@@ -1,0 +1,781 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] feat: unique Trust Center link keys
+
+Without it a Request-Key for a TC link key gets the global key back. Strict devices (seen on a stock nRF Connect SDK router) leave the network after that.
+
+The device gets a random key. It becomes its TC link key once Verify-Key matches. A repeated Request-Key gets the same key. Devices joining without the network key fall back to their preconfigured key. The keys are saved with the application link keys.
+
+Same goal as https://github.com/Nerivec/zigbee-on-host/pull/157 by AlexeyVdovin, which also provides the stale key tests. All commands to a device with its own key are sealed with that key here, not only Confirm-Key.
+---
+ src/zigbee-stack/aps-handler.ts               |  21 +-
+ src/zigbee-stack/frame.ts                     |   6 +-
+ src/zigbee-stack/stack-context.ts             |  72 +++++-
+ test/compliance/aps.test.ts                   | 208 +++++++++++++++++-
+ test/compliance/integration.test.ts           |   2 +-
+ test/compliance/security.test.ts              |   2 +-
+ test/compliance/tc-link-key-staleness.test.ts | 170 ++++++++++++++
+ test/drivers/ot-rcp-driver.test.ts            |   6 +
+ test/zigbee-stack/stack-context.test.ts       |  50 +++++
+ 9 files changed, 521 insertions(+), 16 deletions(-)
+ create mode 100644 test/compliance/tc-link-key-staleness.test.ts
+
+diff --git a/src/zigbee-stack/aps-handler.ts b/src/zigbee-stack/aps-handler.ts
+index faf0ef2..21dce72 100644
+--- a/src/zigbee-stack/aps-handler.ts
++++ b/src/zigbee-stack/aps-handler.ts
+@@ -1149,6 +1149,7 @@ export class APSHandler {
+      * @param apsDeliveryMode Delivery mode (unicast/broadcast)
+      * @param apsSecurityHeader Optional APS security header definition
+      * @param disableACKRequest Whether to suppress APS ACK request
++     * @param apsKey Link key for APS security, undefined for the global TC link key
+      * @returns True if success sending (or indirect transmission)
+      */
+     public async sendCommand(
+@@ -1161,6 +1162,7 @@ export class APSHandler {
+         apsDeliveryMode: ZigbeeAPSDeliveryMode.UNICAST | ZigbeeAPSDeliveryMode.BCAST,
+         apsSecurityHeader: ZigbeeSecurityHeader | undefined,
+         disableACKRequest = false,
++        apsKey?: Buffer,
+     ): Promise<boolean> {
+         let nwkSecurityHeader: ZigbeeSecurityHeader | undefined;
+ 
+@@ -1232,7 +1234,7 @@ export class APSHandler {
+             },
+             finalPayload,
+             apsSecurityHeader,
+-            undefined, // use pre-hashed this.context.netParams.tcKey,
++            apsKey, // undefined: pre-hashed this.context.netParams.tcKey
+         );
+         const nwkFrame = encodeZigbeeNWKFrame(
+             {
+@@ -1487,6 +1489,8 @@ export class APSHandler {
+                 // keySeqNum: undefined, only for keyId NWK
+                 micLen: 4,
+             }, // apsSecurityHeader
++            false, // disableACKRequest
++            this.#context.getTCLinkKey(destination64),
+         );
+     }
+ 
+@@ -1570,6 +1574,7 @@ export class APSHandler {
+                 micLen: 4,
+             }, // apsSecurityHeader
+             true, // disableACKRequest TODO: follows sniffed but not spec?
++            isBroadcast ? undefined : this.#context.getTCLinkKey(destination64),
+         );
+     }
+ 
+@@ -1619,6 +1624,8 @@ export class APSHandler {
+                 // keySeqNum: undefined, only for keyId NWK
+                 micLen: 4,
+             }, // apsSecurityHeader
++            false, // disableACKRequest
++            this.#context.getTCLinkKey(this.#context.address16ToAddress64.get(nwkDest16)),
+         );
+     }
+ 
+@@ -1735,7 +1742,7 @@ export class APSHandler {
+                     source64: this.#context.netParams.eui64,
+                     micLen: 4,
+                 },
+-                undefined, // use pre-hashed this.context.netParams.tcKey,
++                this.#context.getTCLinkKey(device64),
+             );
+ 
+             await this.sendTunnel(nwkHeader.source16!, device64, tApsCmdFrame);
+@@ -1977,7 +1984,7 @@ export class APSHandler {
+                 );
+ 
+                 if (this.#context.trustCenterPolicies.allowTCKeyRequest === TrustCenterKeyRequestPolicy.ALLOWED) {
+-                    await this.sendTransportKeyTC(nwkHeader.source16!, this.#context.netParams.tcKey, requester64);
++                    await this.sendTransportKeyTC(nwkHeader.source16!, this.#context.generateTCLinkKey(requester64), requester64);
+                 }
+                 // TODO TrustCenterKeyRequestPolicy.ONLY_PROVISIONAL
+                 //      this.apsDeviceKeyPairSet => find deviceAddress === this.context.deviceTable.get(nwkHeader.source).address64 => check provisional or drop msg
+@@ -2173,9 +2180,7 @@ export class APSHandler {
+      *       - 0xad (SECURITY_FAILURE) when hash doesn't match
+      *       - 0xa3 (ILLEGAL_REQUEST) for APP_MASTER in TC
+      *       - 0xaa (NOT_SUPPORTED) for unknown key types
+-     * - ⚠️  SPEC COMPLIANCE: Hash verification uses pre-computed tcVerifyKeyHash from context
+-     *       - Spec B.1.4: hash should be keyed hash function with input string '0x03'
+-     *       - Implementation appears correct (context.tcVerifyKeyHash is computed correctly)
++     * - ✅ Verifies the hash against the issued, unique or global TC link key of the device (verifyTCLinkKey)
+      * - ⚠️ Not valid for distributed mode but implementation is never distributed mode
+      * - ✅ Sends CONFIRM_KEY in response with appropriate status
+      * - ❓ UNCERTAIN: keyType=CMD_KEY_APP_MASTER (0x02) returns ILLEGAL_REQUEST for TC
+@@ -2208,7 +2213,7 @@ export class APSHandler {
+ 
+             if (keyType === ZigbeeAPSConsts.CMD_KEY_TC_LINK) {
+                 // TODO: not valid if operating in distributed network
+-                const status = this.#context.tcVerifyKeyHash.equals(keyHash) ? 0x00 /* SUCCESS */ : 0xad; /* SECURITY_FAILURE */
++                const status = this.#context.verifyTCLinkKey(source, keyHash) ? 0x00 /* SUCCESS */ : 0xad; /* SECURITY_FAILURE */
+ 
+                 await this.sendConfirmKey(nwkHeader.source16!, status, keyType, source);
+             } else if (keyType === ZigbeeAPSConsts.CMD_KEY_APP_MASTER) {
+@@ -2287,6 +2292,8 @@ export class APSHandler {
+                 // keySeqNum: undefined, only for keyId NWK
+                 micLen: 4,
+             }, // apsSecurityHeader
++            false, // disableACKRequest
++            this.#context.getTCLinkKey(destination64),
+         );
+ 
+         const device = this.#context.deviceTable.get(destination64);
+diff --git a/src/zigbee-stack/frame.ts b/src/zigbee-stack/frame.ts
+index 51211ec..5bff48a 100644
+--- a/src/zigbee-stack/frame.ts
++++ b/src/zigbee-stack/frame.ts
+@@ -177,12 +177,12 @@ export async function processFrame(
+                     return;
+                 }
+ 
++                const nwkSource64 = nwkHeader.source64 ?? context.address16ToAddress64.get(nwkHeader.source16!);
+                 const apsPayload = decodeZigbeeAPSPayload(
+                     nwkPayload,
+                     apsHOutOffset,
+-                    undefined, // use pre-hashed this.context.netParams.tcKey,
+-                    /* nwkHeader.frameControl.extendedSource ? nwkHeader.source64 : this.context.address16ToAddress64.get(nwkHeader.source16!) */
+-                    nwkHeader.source64 ?? context.address16ToAddress64.get(nwkHeader.source16!),
++                    apsFCF.security ? context.getTCLinkKey(nwkSource64) : undefined, // undefined: pre-hashed this.context.netParams.tcKey
++                    nwkSource64,
+                     apsFCF,
+                     apsHeader,
+                 );
+diff --git a/src/zigbee-stack/stack-context.ts b/src/zigbee-stack/stack-context.ts
+index a398594..d253f78 100644
+--- a/src/zigbee-stack/stack-context.ts
++++ b/src/zigbee-stack/stack-context.ts
+@@ -1,3 +1,4 @@
++import { randomBytes } from "node:crypto";
+ import { readFile, rm, writeFile } from "node:fs/promises";
+ import { logger } from "../utils/logger.js";
+ import { decodeMACCapabilities, encodeMACCapabilities, MACAssociationStatus, type MACCapabilities, type MACHeader } from "../zigbee/mac.js";
+@@ -381,8 +382,10 @@ export class StackContext {
+     readonly sourceRouteTable = new Map<number, SourceRouteTableEntry[]>();
+     /** Application link keys stored for device pairs (ordered by IEEE address) */
+     readonly appLinkKeyTable = new Map<string, AppLinkKeyStoreEntry>();
+-    /** Install code metadata per device (mapped by IEEE address) */
++    /** Link key derived from the install code per device (mapped by IEEE address) */
+     readonly installCodeTable = new Map<bigint, Buffer>();
++    /** Unique TC link keys sent on Request-Key, in use once the device verifies them (mapped by IEEE address) */
++    readonly issuedTCLinkKeys = new Map<bigint, Buffer>();
+     /** Trust Center policies */
+     readonly trustCenterPolicies: TrustCenterPolicies = {
+         allowJoins: false,
+@@ -503,6 +506,7 @@ export class StackContext {
+         this.sourceRouteTable.clear();
+         this.appLinkKeyTable.clear();
+         this.installCodeTable.clear();
++        this.issuedTCLinkKeys.clear();
+         this.macNoACKs.clear();
+         this.pendingAssociations.clear();
+         this.indirectTransmissions.clear();
+@@ -950,6 +954,65 @@ export class StackContext {
+         this.appLinkKeyTable.set(this.#makeAppLinkKeyId(canonicalA, canonicalB), stored);
+     }
+ 
++    /**
++     * TC link key of a device: its unique or install code key, stored with the Trust Center as pair.
++     * @returns undefined for the global TC link key
++     */
++    public getTCLinkKey(device64: bigint | undefined): Buffer | undefined {
++        return device64 === undefined ? undefined : this.getAppLinkKey(device64, this.netParams.eui64);
++    }
++
++    /**
++     * Unique TC link key for a device, in use once the device verifies it.
++     * A repeated request gets the same key again.
++     */
++    public generateTCLinkKey(device64: bigint): Buffer {
++        let key = this.issuedTCLinkKeys.get(device64);
++
++        if (key === undefined) {
++            key = randomBytes(ZigbeeConsts.SEC_KEYSIZE);
++
++            this.issuedTCLinkKeys.set(device64, key);
++        }
++
++        return key;
++    }
++
++    /**
++     * Check a Verify-Key hash against the issued, unique or global TC link key of a device.
++     * A matching issued key becomes the device's TC link key.
++     */
++    public verifyTCLinkKey(device64: bigint, hash: Buffer): boolean {
++        const issued = this.issuedTCLinkKeys.get(device64);
++        const key = issued ?? this.getTCLinkKey(device64);
++        const expected = key === undefined ? this.tcVerifyKeyHash : makeKeyedHash(key, 0x03 /* input byte per spec for VERIFY_KEY */);
++
++        if (!expected.equals(hash)) {
++            return false;
++        }
++
++        if (issued !== undefined) {
++            this.setAppLinkKey(device64, this.netParams.eui64, issued);
++        }
++
++        return true;
++    }
++
++    /**
++     * Back to the preconfigured TC link key (global or install code) for a device joining without the network key.
++     */
++    public resetTCLinkKey(device64: bigint): void {
++        this.issuedTCLinkKeys.delete(device64);
++
++        const installCodeKey = this.installCodeTable.get(device64);
++
++        if (installCodeKey === undefined) {
++            this.appLinkKeyTable.delete(this.#makeAppLinkKeyId(device64, this.netParams.eui64));
++        } else {
++            this.setAppLinkKey(device64, this.netParams.eui64, installCodeKey);
++        }
++    }
++
+     /**
+      * 05-3474-23 #4.5.1 (Install Code processing)
+      *
+@@ -993,7 +1056,7 @@ export class StackContext {
+ 
+         const key = aes128MmoHash(installCode);
+ 
+-        this.installCodeTable.set(device64, installCode);
++        this.installCodeTable.set(device64, key);
+         this.setAppLinkKey(device64, this.netParams.eui64, key);
+ 
+         return key;
+@@ -1476,6 +1539,11 @@ export class StackContext {
+         );
+ 
+         if (status === MACAssociationStatus.SUCCESS) {
++            if (initialJoin && source64 !== undefined) {
++                // joins without the network key use the preconfigured link key
++                this.resetTCLinkKey(source64);
++            }
++
+             if (initialJoin || unknownRejoin) {
+                 this.deviceTable.set(source64!, {
+                     address16: newAddress16,
+diff --git a/test/compliance/aps.test.ts b/test/compliance/aps.test.ts
+index 3a49e06..26b444f 100644
+--- a/test/compliance/aps.test.ts
++++ b/test/compliance/aps.test.ts
+@@ -16,7 +16,14 @@ import { mkdirSync, rmSync } from "node:fs";
+ import { join } from "node:path";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { encodeMACFrameZigbee, MACFrameAddressMode, MACFrameType, type MACHeader, ZigbeeMACConsts } from "../../src/zigbee/mac.js";
+-import { makeKeyedHashByType, registerDefaultHashedKeys, ZigbeeConsts, ZigbeeKeyType, ZigbeeSecurityLevel } from "../../src/zigbee/zigbee.js";
++import {
++    makeKeyedHash,
++    makeKeyedHashByType,
++    registerDefaultHashedKeys,
++    ZigbeeConsts,
++    ZigbeeKeyType,
++    ZigbeeSecurityLevel,
++} from "../../src/zigbee/zigbee.js";
+ import {
+     decodeZigbeeAPSFrameControl,
+     decodeZigbeeAPSHeader,
+@@ -1806,8 +1813,13 @@ describe("Zigbee 3.0 Application Support (APS) Layer Compliance", () => {
+             expect(apsFrameControl.security).toStrictEqual(true);
+             expect(apsPayload.readUInt8(0)).toStrictEqual(ZigbeeAPSCommandId.TRANSPORT_KEY);
+             expect(apsPayload.readUInt8(1)).toStrictEqual(ZigbeeAPSConsts.CMD_KEY_TC_LINK);
+-            expect(apsPayload.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(context.netParams.tcKey);
++            // unique key, pending until verified
++            const key = context.issuedTCLinkKeys.get(requester64);
++            expect(key).toHaveLength(ZigbeeAPSConsts.CMD_KEY_LENGTH);
++            expect(key).not.toStrictEqual(context.netParams.tcKey);
++            expect(apsPayload.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(key);
+             expect(apsPayload.readBigUInt64LE(2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(requester64);
++            expect(context.getTCLinkKey(requester64)).toBeUndefined();
+             expect(context.netParams.tcKeyFrameCounter).toStrictEqual(1);
+ 
+             mockMACHandlerCallbacks.onSendFrame = vi.fn();
+@@ -2491,6 +2503,198 @@ describe("Zigbee 3.0 Application Support (APS) Layer Compliance", () => {
+         });
+     });
+ 
++    /**
++     * Zigbee Spec 05-3474-23 §4.4.11: unique Trust Center link keys
++     */
++    describe("Unique TC link keys", () => {
++        const device16 = 0x6c6d;
++        const device64 = 0x00124b00ff00cc11n;
++
++        beforeEach(() => {
++            registerNeighborDevice(context, device16, device64);
++        });
++
++        function decodeAPSFrameWithKey(frame: DecodedMACFrame, key: Buffer) {
++            const macPayload = frame.buffer.subarray(frame.payloadOffset, frame.buffer.length - 2);
++            const [nwkFrameControl, nwkOffset] = decodeZigbeeNWKFrameControl(macPayload, 0);
++            const [nwkHeader, payloadOffset] = decodeZigbeeNWKHeader(macPayload, nwkOffset, nwkFrameControl);
++            const nwkPayload = nwkFrameControl.security
++                ? decodeZigbeeNWKPayload(macPayload, payloadOffset, undefined, context.netParams.eui64, nwkFrameControl, nwkHeader)
++                : macPayload.subarray(payloadOffset);
++            const [apsFrameControl, apsOffset] = decodeZigbeeAPSFrameControl(nwkPayload, 0);
++            const [apsHeader, apsPayloadOffset] = decodeZigbeeAPSHeader(nwkPayload, apsOffset, apsFrameControl);
++
++            return decodeZigbeeAPSPayload(nwkPayload, apsPayloadOffset, key, context.netParams.eui64, apsFrameControl, apsHeader);
++        }
++
++        function keyCommandHeaders(seqNum: number): [MACHeader, ZigbeeNWKHeader, ZigbeeAPSHeader] {
++            return [
++                {
++                    frameControl: createMACFrameControl(MACFrameType.DATA, MACFrameAddressMode.SHORT, MACFrameAddressMode.SHORT),
++                    sequenceNumber: seqNum,
++                    destinationPANId: netParams.panId,
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    source16: device16,
++                    commandId: undefined,
++                    fcs: 0,
++                },
++                {
++                    frameControl: {
++                        frameType: ZigbeeNWKFrameType.DATA,
++                        protocolVersion: ZigbeeNWKConsts.VERSION_2007,
++                        discoverRoute: ZigbeeNWKRouteDiscovery.SUPPRESS,
++                        multicast: false,
++                        security: true,
++                        sourceRoute: false,
++                        extendedDestination: false,
++                        extendedSource: true,
++                        endDeviceInitiator: false,
++                    },
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    source16: device16,
++                    source64: device64,
++                    radius: 5,
++                    seqNum,
++                },
++                {
++                    frameControl: {
++                        frameType: ZigbeeAPSFrameType.CMD,
++                        deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
++                        ackFormat: false,
++                        security: true,
++                        ackRequest: false,
++                        extendedHeader: false,
++                    },
++                    counter: seqNum,
++                },
++            ];
++        }
++
++        it("hands out a unique key on Request-Key and uses it once verified", async () => {
++            const frames: Buffer[] = [];
++            mockMACHandlerCallbacks.onSendFrame = vi.fn((payload: Buffer) => {
++                frames.push(Buffer.from(payload));
++                return Promise.resolve();
++            });
++
++            await apsHandler.processCommand(
++                Buffer.from([ZigbeeAPSCommandId.REQUEST_KEY, ZigbeeAPSConsts.CMD_KEY_TC_LINK]),
++                ...keyCommandHeaders(0x20),
++            );
++
++            // sent under the key the device still holds (global)
++            const transport = decodeAPSFrame(decodeMACFramePayload(frames[0]!));
++            const key = transport.apsPayload.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH);
++
++            expect(transport.apsHeader.securityHeader?.control.keyId).toStrictEqual(ZigbeeKeyType.LOAD);
++            expect(key).not.toStrictEqual(context.netParams.tcKey);
++            expect(context.getTCLinkKey(device64)).toBeUndefined();
++
++            const verify = Buffer.alloc(1 + 1 + 8 + ZigbeeAPSConsts.CMD_KEY_LENGTH);
++            verify.writeUInt8(ZigbeeAPSCommandId.VERIFY_KEY, 0);
++            verify.writeUInt8(ZigbeeAPSConsts.CMD_KEY_TC_LINK, 1);
++            verify.writeBigUInt64LE(device64, 2);
++            makeKeyedHash(key, 0x03).copy(verify, 10);
++            const [verifyMAC, verifyNWK, verifyAPS] = keyCommandHeaders(0x21);
++            verifyAPS.frameControl.security = false;
++
++            await apsHandler.processCommand(verify, verifyMAC, verifyNWK, verifyAPS);
++
++            expect(context.getTCLinkKey(device64)).toStrictEqual(key);
++
++            const confirm = decodeAPSFrameWithKey(decodeMACFramePayload(frames[1]!), key);
++
++            expect(confirm.readUInt8(0)).toStrictEqual(ZigbeeAPSCommandId.CONFIRM_KEY);
++            expect(confirm.readUInt8(1)).toStrictEqual(0x00);
++            expect(() => decodeAPSFrame(decodeMACFramePayload(frames[1]!))).toThrow("Auth tag mismatch");
++
++            // TC rejoin: network key under the unique key
++            await apsHandler.sendTransportKeyNWK(device16, context.netParams.networkKey, 0, device64);
++
++            const nwkKey = decodeAPSFrameWithKey(decodeMACFramePayload(frames[2]!), key);
++
++            expect(nwkKey.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(context.netParams.networkKey);
++
++            mockMACHandlerCallbacks.onSendFrame = vi.fn();
++        });
++
++        it("decrypts APS frames from a device with its unique key", async () => {
++            const router16 = 0x2ffa;
++            const router64 = 0x00124b00ff00cc22n;
++            const joiner16 = 0xcac5;
++            const joiner64 = 0x00124b00ff00cc33n;
++            const routerKey = Buffer.from("00112233445566778899aabbccddeeff", "hex");
++            registerNeighborDevice(context, router16, router64);
++            context.setAppLinkKey(router64, context.netParams.eui64, routerKey);
++
++            const updateDevice = Buffer.alloc(12);
++            updateDevice.writeUInt8(ZigbeeAPSCommandId.UPDATE_DEVICE, 0);
++            updateDevice.writeBigUInt64LE(joiner64, 1);
++            updateDevice.writeUInt16LE(joiner16, 9);
++            updateDevice.writeUInt8(0x00 /* STANDARD_DEVICE_SECURED_REJOIN */, 11);
++
++            const apsFrame = encodeZigbeeAPSFrame(
++                {
++                    frameControl: {
++                        frameType: ZigbeeAPSFrameType.CMD,
++                        deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
++                        ackFormat: false,
++                        security: true,
++                        ackRequest: false,
++                        extendedHeader: false,
++                    },
++                    counter: 0x30,
++                },
++                updateDevice,
++                {
++                    control: { level: ZigbeeSecurityLevel.NONE, keyId: ZigbeeKeyType.LINK, nonce: true, reqVerifiedFc: false },
++                    frameCounter: 1234,
++                    source64: router64,
++                    micLen: 4,
++                },
++                routerKey,
++            );
++            const nwkFrame = encodeZigbeeNWKFrame(
++                {
++                    frameControl: {
++                        frameType: ZigbeeNWKFrameType.DATA,
++                        protocolVersion: ZigbeeNWKConsts.VERSION_2007,
++                        discoverRoute: ZigbeeNWKRouteDiscovery.SUPPRESS,
++                        multicast: false,
++                        security: false,
++                        sourceRoute: false,
++                        extendedDestination: false,
++                        extendedSource: false,
++                        endDeviceInitiator: false,
++                    },
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    source16: router16,
++                    radius: 5,
++                    seqNum: 0x31,
++                },
++                apsFrame,
++            );
++            const macFrame = encodeMACFrameZigbee(
++                {
++                    frameControl: createMACFrameControl(MACFrameType.DATA, MACFrameAddressMode.SHORT, MACFrameAddressMode.SHORT),
++                    sequenceNumber: 0x32,
++                    destinationPANId: netParams.panId,
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    sourcePANId: netParams.panId,
++                    source16: router16,
++                    fcs: 0,
++                },
++                nwkFrame,
++            );
++            const processUpdateDeviceSpy = vi.spyOn(apsHandler, "processUpdateDevice");
++
++            await processFrame(macFrame, context, macHandler, nwkHandler, nwkGPHandler, apsHandler, 0x5a);
++
++            expect(processUpdateDeviceSpy).toHaveBeenCalledTimes(1);
++            expect(context.deviceTable.get(joiner64)?.address16).toStrictEqual(joiner16);
++        });
++    });
++
+     /**
+      * Zigbee Spec 05-3474-23 §2.2.12: Fragmentation
+      * APS fragmentation SHALL split large payloads across multiple frames.
+diff --git a/test/compliance/integration.test.ts b/test/compliance/integration.test.ts
+index 9cd765c..5fb8d26 100644
+--- a/test/compliance/integration.test.ts
++++ b/test/compliance/integration.test.ts
+@@ -908,7 +908,7 @@ describe("Integration and End-to-End Compliance", () => {
+             expect(decoded.apsHeader.securityHeader!.control.keyId).toStrictEqual(ZigbeeKeyType.LOAD);
+             expect(decoded.apsPayload.readUInt8(0)).toStrictEqual(ZigbeeAPSCommandId.TRANSPORT_KEY);
+             expect(decoded.apsPayload.readUInt8(1)).toStrictEqual(ZigbeeAPSConsts.CMD_KEY_TC_LINK);
+-            expect(decoded.apsPayload.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(context.netParams.tcKey);
++            expect(decoded.apsPayload.subarray(2, 2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(context.issuedTCLinkKeys.get(device64));
+             expect(decoded.apsPayload.readBigUInt64LE(2 + ZigbeeAPSConsts.CMD_KEY_LENGTH)).toStrictEqual(device64);
+             expect(context.netParams.tcKeyFrameCounter).toStrictEqual(tcCounterStart + 1);
+         });
+diff --git a/test/compliance/security.test.ts b/test/compliance/security.test.ts
+index d3e6b76..236cf09 100644
+--- a/test/compliance/security.test.ts
++++ b/test/compliance/security.test.ts
+@@ -977,7 +977,7 @@ describe("Zigbee 3.0 Security Compliance", () => {
+             const storedCode = context.installCodeTable.get(device64);
+             const linkKey = context.getAppLinkKey(device64, context.netParams.eui64);
+ 
+-            expect(storedCode?.equals(codeVector)).toStrictEqual(true);
++            expect(storedCode?.equals(linkKeyVector)).toStrictEqual(true);
+             expect(derived.equals(linkKeyVector)).toStrictEqual(true);
+             expect(linkKey?.equals(linkKeyVector)).toStrictEqual(true);
+         });
+diff --git a/test/compliance/tc-link-key-staleness.test.ts b/test/compliance/tc-link-key-staleness.test.ts
+new file mode 100644
+index 0000000..3c2abed
+--- /dev/null
++++ b/test/compliance/tc-link-key-staleness.test.ts
+@@ -0,0 +1,170 @@
++/**
++ * Zigbee Specification Compliance Tests — stale trust centre link keys
++ *
++ * 05-3474-23 #4.7.3.1 step 2b, #4.7.3.11.1
++ *
++ * The defect this pins down, end to end:
++ *
++ * A unique trust centre link key issued to one incarnation of an IEEE survives
++ * that device's departure. When the device comes back factory reset it holds
++ * only the well-known key, so that is what it proves in VERIFY_KEY — the
++ * correct proof for a device with no unique key. The trust centre, still
++ * holding the stale entry, compares that proof against the OLD key and answers
++ * SECURITY_FAILURE. The device is then unjoinable, and nothing in the exchange
++ * says why: the joiner's proof is right, the comparison is right, and only the
++ * key the trust centre reaches for is stale.
++ *
++ * This test drives the real StackContext and APSHandler — no mocked associate,
++ * no mocked key table — so it fails on a tree without the fix and passes on one
++ * with it. It deliberately uses no API the fix introduces, so the same file
++ * compiles and runs on both.
++ */
++
++import { mkdirSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { MACAssociationStatus, type MACCapabilities, type MACHeader } from "../../src/zigbee/mac.js";
++import { makeKeyedHashByType, registerDefaultHashedKeys, ZigbeeKeyType } from "../../src/zigbee/zigbee.js";
++import { ZigbeeAPSConsts, type ZigbeeAPSHeader } from "../../src/zigbee/zigbee-aps.js";
++import type { ZigbeeNWKHeader } from "../../src/zigbee/zigbee-nwk.js";
++import { APSHandler, type APSHandlerCallbacks } from "../../src/zigbee-stack/aps-handler.js";
++import { MACHandler, type MACHandlerCallbacks } from "../../src/zigbee-stack/mac-handler.js";
++import { NWKHandler, type NWKHandlerCallbacks } from "../../src/zigbee-stack/nwk-handler.js";
++import { type NetworkParameters, StackContext, type StackContextCallbacks } from "../../src/zigbee-stack/stack-context.js";
++import { NETDEF_EXTENDED_PAN_ID, NETDEF_NETWORK_KEY, NETDEF_PAN_ID, NETDEF_TC_KEY } from "../data.js";
++import { NO_ACK_CODE } from "./utils.js";
++
++describe("Stale trust centre link keys", () => {
++    let netParams: NetworkParameters;
++    let saveDir: string;
++    let context: StackContext;
++    let apsHandler: APSHandler;
++
++    const capabilities: MACCapabilities = {
++        alternatePANCoordinator: false,
++        deviceType: 1,
++        powerSource: 1,
++        rxOnWhenIdle: true,
++        securityCapability: true,
++        allocateAddress: true,
++    };
++
++    beforeEach(async () => {
++        netParams = {
++            eui64: 0x00124b0012345678n,
++            panId: NETDEF_PAN_ID,
++            extendedPanId: NETDEF_EXTENDED_PAN_ID.readBigUInt64LE(),
++            channel: 15,
++            nwkUpdateId: 0,
++            txPower: 5,
++            networkKey: Buffer.from(NETDEF_NETWORK_KEY),
++            networkKeyFrameCounter: 0,
++            networkKeySequenceNumber: 0,
++            tcKey: Buffer.from(NETDEF_TC_KEY),
++            tcKeyFrameCounter: 0,
++        };
++        saveDir = `temp_STALEKEY_${Math.floor(Math.random() * 1000000)}`;
++        mkdirSync(saveDir, { recursive: true });
++
++        registerDefaultHashedKeys(
++            makeKeyedHashByType(ZigbeeKeyType.LINK, Buffer.from(NETDEF_TC_KEY)),
++            makeKeyedHashByType(ZigbeeKeyType.NWK, Buffer.from(NETDEF_NETWORK_KEY)),
++            makeKeyedHashByType(ZigbeeKeyType.TRANSPORT, Buffer.from(NETDEF_TC_KEY)),
++            makeKeyedHashByType(ZigbeeKeyType.LOAD, Buffer.from(NETDEF_TC_KEY)),
++        );
++
++        const stackContextCallbacks: StackContextCallbacks = { onDeviceLeft: vi.fn() };
++        const macCallbacks: MACHandlerCallbacks = {
++            onFrame: vi.fn(),
++            onSendFrame: vi.fn(),
++            onAPSSendTransportKeyNWK: vi.fn(),
++            onMarkRouteSuccess: vi.fn(),
++            onMarkRouteFailure: vi.fn(),
++            onSrcMatchUpdate: vi.fn(),
++        };
++        const nwkCallbacks: NWKHandlerCallbacks = { onAPSSendTransportKeyNWK: vi.fn() };
++        const apsCallbacks: APSHandlerCallbacks = {
++            onFrame: vi.fn(),
++            onDeviceJoined: vi.fn(),
++            onDeviceRejoined: vi.fn(),
++            onDeviceAuthorized: vi.fn(),
++        };
++
++        context = new StackContext(stackContextCallbacks, join(saveDir, "zoh.save"), netParams);
++        await context.loadState();
++
++        const macHandler = new MACHandler(context, macCallbacks, NO_ACK_CODE);
++        const nwkHandler = new NWKHandler(context, macHandler, nwkCallbacks);
++        apsHandler = new APSHandler(context, macHandler, nwkHandler, apsCallbacks);
++    });
++
++    afterEach(() => {
++        apsHandler.stop();
++        rmSync(saveDir, { force: true, recursive: true });
++    });
++
++    /** What the trust centre answered, from the CONFIRM_KEY it sent. */
++    const verifyAsFactoryResetDevice = async (device16: number, device64: bigint): Promise<number> => {
++        // A device holding no unique key proves the well-known one. That is
++        // precisely `tcVerifyKeyHash`.
++        const data = Buffer.alloc(1 + 8 + ZigbeeAPSConsts.CMD_KEY_LENGTH);
++        let offset = 0;
++        data.writeUInt8(ZigbeeAPSConsts.CMD_KEY_TC_LINK, offset);
++        offset += 1;
++        data.writeBigUInt64LE(device64, offset);
++        offset += 8;
++        context.tcVerifyKeyHash.copy(data, offset);
++
++        const macHeader = { frameControl: {}, source16: device16, source64: device64 } as MACHeader;
++        const nwkHeader = { frameControl: {}, source16: device16, source64: device64 } as ZigbeeNWKHeader;
++        const apsHeader = { frameControl: {} } as ZigbeeAPSHeader;
++
++        const sendSpy = vi.spyOn(apsHandler, "sendConfirmKey").mockResolvedValue(true);
++
++        try {
++            await apsHandler.processVerifyKey(data, 0, macHeader, nwkHeader, apsHeader);
++
++            expect(sendSpy).toHaveBeenCalledTimes(1);
++
++            return sendSpy.mock.calls[0][1];
++        } finally {
++            sendSpy.mockRestore();
++        }
++    };
++
++    it("accepts a factory-reset device's well-known-key proof after a previous incarnation held a unique key", async () => {
++        const device64 = 0x00124b00ffee0404n;
++
++        // The unique key issued to the PREVIOUS incarnation of this IEEE.
++        context.setAppLinkKey(device64, netParams.eui64, Buffer.from("0f0e0d0c0b0a09080706050403020100", "hex"));
++
++        expect(context.getAppLinkKey(device64, netParams.eui64)).toBeDefined();
++
++        // The device is factory reset, and joins anew: an unsecured INITIAL
++        // join, not a rejoin.
++        context.allowJoins(60, true);
++
++        const [status, assigned16] = await context.associate(undefined, device64, true, capabilities, true);
++
++        expect(status).toStrictEqual(MACAssociationStatus.SUCCESS);
++
++        // 0x00 SUCCESS -- the stale entry is gone, so the correct well-known
++        // proof is compared against the well-known key.
++        // 0xad SECURITY_FAILURE is the defect: the correct proof compared
++        // against the stale unique key.
++        expect(await verifyAsFactoryResetDevice(assigned16, device64)).toStrictEqual(0x00);
++    });
++
++    it("still accepts the proof when no previous key was ever issued", async () => {
++        const device64 = 0x00124b00ffee0505n;
++
++        context.allowJoins(60, true);
++
++        const [status, assigned16] = await context.associate(undefined, device64, true, capabilities, true);
++
++        expect(status).toStrictEqual(MACAssociationStatus.SUCCESS);
++        // Control: this passes on both trees. It is what proves the test above
++        // isolates the stale entry and nothing else about the join.
++        expect(await verifyAsFactoryResetDevice(assigned16, device64)).toStrictEqual(0x00);
++    });
++});
+diff --git a/test/drivers/ot-rcp-driver.test.ts b/test/drivers/ot-rcp-driver.test.ts
+index f37dc1a..c51b4bc 100644
+--- a/test/drivers/ot-rcp-driver.test.ts
++++ b/test/drivers/ot-rcp-driver.test.ts
+@@ -2368,6 +2368,12 @@ describe("OT RCP Driver", () => {
+             driver.transport.emit("data", makeSpinelLastStatus(nextTidFromStartup + 6));
+             await vi.advanceTimersByTimeAsync(10);
+ 
++            // vectors verify the key that was sent
++            vi.spyOn(driver.context, "generateTCLinkKey").mockImplementationOnce((device64) => {
++                driver.context.issuedTCLinkKeys.set(device64, Buffer.from(NETDEF_TC_KEY));
++
++                return Buffer.from(NETDEF_TC_KEY);
++            });
+             driver.transport.emit("data", makeSpinelStreamRaw(1, NET2_REQUEST_KEY_TC_FROM_DEVICE, Buffer.from([0xd3, 0xff, 0x00, 0x00])));
+             await vi.advanceTimersByTimeAsync(10);
+             // TRANSPORT_KEY TC => OK
+diff --git a/test/zigbee-stack/stack-context.test.ts b/test/zigbee-stack/stack-context.test.ts
+index 657f011..a193f1b 100644
+--- a/test/zigbee-stack/stack-context.test.ts
++++ b/test/zigbee-stack/stack-context.test.ts
+@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { MACCapabilities } from "../../src/zigbee/mac.js";
++import { makeKeyedHash } from "../../src/zigbee/zigbee.js";
+ import { DeviceTLVTag, readDeviceTLVs, readSourceRouteTLVs, SourceRouteTLVTag, TLVTag } from "../../src/zigbee-stack/save-serializer.js";
+ import {
+     ApplicationKeyRequestPolicy,
+@@ -283,6 +284,55 @@ describe("StackContext", () => {
+         });
+     });
+ 
++    describe("TC link keys", () => {
++        const device64 = 0x00124b00aabbcc01n;
++
++        it("uses a requested key once verified", () => {
++            const key = context.generateTCLinkKey(device64);
++
++            expect(key).toHaveLength(16);
++            expect(context.getTCLinkKey(device64)).toBeUndefined();
++            expect(context.verifyTCLinkKey(device64, Buffer.alloc(16, 0xaa))).toStrictEqual(false);
++            expect(context.getTCLinkKey(device64)).toBeUndefined();
++            expect(context.verifyTCLinkKey(device64, makeKeyedHash(key, 0x03))).toStrictEqual(true);
++            expect(context.getTCLinkKey(device64)).toStrictEqual(key);
++        });
++
++        it("sends the same key again on a repeated request", () => {
++            const key = context.generateTCLinkKey(device64);
++
++            expect(context.generateTCLinkKey(device64)).toStrictEqual(key);
++            expect(context.verifyTCLinkKey(device64, makeKeyedHash(key, 0x03))).toStrictEqual(true);
++            expect(context.generateTCLinkKey(device64)).toStrictEqual(key);
++            expect(context.verifyTCLinkKey(device64, makeKeyedHash(key, 0x03))).toStrictEqual(true);
++        });
++
++        it("verifies the global key when the device has no unique key", () => {
++            expect(context.verifyTCLinkKey(device64, context.tcVerifyKeyHash)).toStrictEqual(true);
++            expect(context.getTCLinkKey(device64)).toBeUndefined();
++        });
++
++        it("resets to the preconfigured key on join", () => {
++            const key = context.generateTCLinkKey(device64);
++            context.verifyTCLinkKey(device64, makeKeyedHash(key, 0x03));
++
++            context.resetTCLinkKey(device64);
++
++            expect(context.getTCLinkKey(device64)).toBeUndefined();
++            expect(context.issuedTCLinkKeys.size).toStrictEqual(0);
++
++            const installCodeKey = context.addInstallCode(device64, Buffer.from("83fed3407a939723a5c639b26916d505c3b5", "hex"));
++            const replacement = context.generateTCLinkKey(device64);
++            context.verifyTCLinkKey(device64, makeKeyedHash(replacement, 0x03));
++
++            expect(context.getTCLinkKey(device64)).toStrictEqual(replacement);
++
++            context.resetTCLinkKey(device64);
++
++            expect(context.getTCLinkKey(device64)).toStrictEqual(installCodeKey);
++        });
++    });
++
+     describe("RSSI/LQI ranges", () => {
+         it("should allow modifying ranges", () => {
+             context.rssiMin = -90;

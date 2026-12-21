@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: keep the source route on a many-to-one route failure
+
+A router sends this status when it cannot forward a frame from a device to the coordinator. The source route from the coordinator to that device still works but was deleted. Every send then went directly to the device and failed until its next route record.
+
+The coordinator now only starts a new many-to-one route discovery.
+---
+ src/zigbee-stack/nwk-handler.ts |  9 +++++++--
+ test/compliance/nwk.test.ts     | 23 ++++++++++++++++++++++-
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/zigbee-stack/nwk-handler.ts b/src/zigbee-stack/nwk-handler.ts
+index c4692f1..5d7b451 100644
+--- a/src/zigbee-stack/nwk-handler.ts
++++ b/src/zigbee-stack/nwk-handler.ts
+@@ -1061,8 +1061,13 @@ export class NWKHandler {
+             target16 = data.readUInt16LE(offset);
+             offset += 2;
+ 
+-            // mark route as failed with repair - this will expire routes using target as relay and trigger MTORR once
+-            this.markRouteFailure(target16, true);
++            if (status === ZigbeeNWKStatus.MANY_TO_ONE_ROUTE_FAILURE) {
++                // only the way from the device to the coordinator failed, the source route to the device stays
++                setImmediate(this.sendPeriodicManyToOneRouteRequest.bind(this));
++            } else {
++                // mark route as failed with repair - this will expire routes using target as relay and trigger MTORR once
++                this.markRouteFailure(target16, true);
++            }
+         } else if (status === ZigbeeNWKStatus.ADDRESS_CONFLICT) {
+             // In case of an address conflict, it SHALL contain the offending network address.
+             target16 = data.readUInt16LE(offset);
+diff --git a/test/compliance/nwk.test.ts b/test/compliance/nwk.test.ts
+index be261d2..0a3b553 100644
+--- a/test/compliance/nwk.test.ts
++++ b/test/compliance/nwk.test.ts
+@@ -1657,7 +1657,6 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             ["LEGACY_LINK_FAILURE (0x01)", ZigbeeNWKStatus.LEGACY_LINK_FAILURE],
+             ["LINK_FAILURE (0x02)", ZigbeeNWKStatus.LINK_FAILURE],
+             ["SOURCE_ROUTE_FAILURE (0x0b)", ZigbeeNWKStatus.SOURCE_ROUTE_FAILURE],
+-            ["MANY_TO_ONE_ROUTE_FAILURE (0x0c)", ZigbeeNWKStatus.MANY_TO_ONE_ROUTE_FAILURE],
+         ])("purges target routes, expires dependent routes and triggers repair on %s", async (_label, status) => {
+             vi.useFakeTimers();
+             const target16 = 0x7788;
+@@ -1678,6 +1677,28 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             vi.useRealTimers();
+         });
+ 
++        it("keeps source routes and triggers discovery on MANY_TO_ONE_ROUTE_FAILURE (0x0c)", async () => {
++            vi.useFakeTimers();
++            const target16 = 0x7788;
++            const dependent16 = 0x8899;
++            const targetEntry = nwkHandler.createSourceRouteEntry([0x1001], 2);
++            const dependentEntry = nwkHandler.createSourceRouteEntry([target16], 3);
++            context.sourceRouteTable.clear();
++            context.sourceRouteTable.set(target16, [{ ...targetEntry }]);
++            context.sourceRouteTable.set(dependent16, [{ ...dependentEntry }]);
++            const discoverySpy = vi.spyOn(nwkHandler, "sendPeriodicManyToOneRouteRequest").mockResolvedValue();
++
++            await processNetworkStatus(ZigbeeNWKStatus.MANY_TO_ONE_ROUTE_FAILURE, target16);
++            await vi.runAllTimersAsync();
++
++            expect(context.sourceRouteTable.get(target16)).toStrictEqual([targetEntry]);
++            expect(context.sourceRouteTable.get(dependent16)).toStrictEqual([dependentEntry]);
++            expect(discoverySpy).toHaveBeenCalledTimes(1);
++
++            discoverySpy.mockRestore();
++            vi.useRealTimers();
++        });
++
+         it.each([
+             ["LOW_BATTERY_LEVEL (0x03)", deprecatedStatusCodes.lowBatteryLevel],
+             ["NO_ROUTING_CAPACITY (0x04)", deprecatedStatusCodes.noRoutingCapacity],

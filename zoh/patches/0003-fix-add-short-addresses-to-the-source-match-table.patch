@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: add short addresses to the source match table
+
+Sleepy devices may poll with their short address. With only extended addresses in the table the RCP answers those polls without frame pending, so queued frames never reach them.
+
+The tables are written only when they change and concurrent updates coalesce. An RCP that rejects MAC_SRC_MATCH_ENABLED keeps its own frame pending behaviour.
+---
+ src/drivers/ot-rcp-driver.ts          | 128 +++++++++++++------
+ src/zigbee-stack/mac-handler.ts       |   2 +-
+ test/drivers/ot-rcp-driver.test.ts    | 170 ++++++++++++++++++--------
+ test/zigbee-stack/mac-handler.test.ts |  15 +++
+ 4 files changed, 222 insertions(+), 93 deletions(-)
+
+diff --git a/src/drivers/ot-rcp-driver.ts b/src/drivers/ot-rcp-driver.ts
+index 579a5c2..4e07ee1 100644
+--- a/src/drivers/ot-rcp-driver.ts
++++ b/src/drivers/ot-rcp-driver.ts
+@@ -104,6 +104,13 @@ export class OTRCPDriver {
+     #streamRawTail: Promise<void> | undefined;
+ 
+     #networkUp = false;
++    /** RCP accepted MAC_SRC_MATCH_ENABLED: frame pending in poll ACKs follows the tables written by `updateSrcMatchTable` */
++    #srcMatch = false;
++    #srcMatchWriting = false;
++    #srcMatchDirty = false;
++    /** Last written tables, empty after RCP reset */
++    #srcMatchShort = "";
++    #srcMatchExtended = "";
+ 
+     #pendingChangeChannel: NodeJS.Timeout | undefined;
+ 
+@@ -414,39 +421,6 @@ export class OTRCPDriver {
+         await this.sendCommand(SpinelCommandId.PROP_VALUE_SET, payload, true, timeout);
+     }
+ 
+-    /**
+-     * Sync the RCP source-match (pending) table with the set of devices that currently have data
+-     * pending at the MAC layer: devices awaiting an association response, plus devices with a
+-     * non-empty indirect-transmission queue. While a device's extended address is in the table, the
+-     * RCP hardware sets Frame Pending = 1 in its auto-ACK to that device's data request poll, keeping
+-     * the device awake to receive the indirect frame.
+-     *
+-     * This must be managed explicitly: the hardware auto-ACK is emitted by the RCP before the poll is
+-     * handed to the host, so the host cannot set Frame Pending per-poll, only by pre-loading the
+-     * source-match table. Relying on the RCP's default pending behaviour is not portable -- e.g. the
+-     * ESP32 OpenThread RCP enters an enhanced pending mode with an empty table after a stack reset,
+-     * yielding Frame Pending = 0 for every poll, which breaks association and indirect delivery.
+-     */
+-    public async updateSrcMatchTable(): Promise<void> {
+-        const entries = new Set<bigint>(this.context.pendingAssociations.keys());
+-
+-        for (const [address64, txs] of this.context.indirectTransmissions) {
+-            if (txs.length > 0) {
+-                entries.add(address64);
+-            }
+-        }
+-
+-        const [data, offset] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, entries.size * 8);
+-        let o = offset;
+-
+-        for (const address64 of entries) {
+-            data.writeBigUInt64BE(address64, o);
+-            o += 8;
+-        }
+-
+-        await this.setProperty(data);
+-    }
+-
+     public async sendStreamRaw(payload: Buffer): Promise<void> {
+         const data = writePropertyStreamRaw(payload, this.#streamRawConfig);
+         const prev = this.#streamRawTail;
+@@ -463,6 +437,77 @@ export class OTRCPDriver {
+         }
+     }
+ 
++    /**
++     * Write the RCP source match tables: pending associations (extended address) and non-empty indirect queues (both addresses).
++     * The RCP sets frame pending in its ACK to a MAC data request only for these. Concurrent calls coalesce into the running write.
++     */
++    public async updateSrcMatchTable(): Promise<void> {
++        if (!this.#srcMatch) {
++            return;
++        }
++
++        this.#srcMatchDirty = true;
++
++        if (this.#srcMatchWriting) {
++            return;
++        }
++
++        this.#srcMatchWriting = true;
++
++        try {
++            while (this.#srcMatchDirty) {
++                this.#srcMatchDirty = false;
++                const short = new Set<number>();
++                const extended = new Set<bigint>(this.context.pendingAssociations.keys());
++
++                for (const [address64, txs] of this.context.indirectTransmissions) {
++                    if (txs.length > 0) {
++                        extended.add(address64);
++
++                        const address16 = this.context.deviceTable.get(address64)?.address16;
++
++                        if (address16 !== undefined) {
++                            short.add(address16);
++                        }
++                    }
++                }
++
++                const [shortData, shortOffset] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_SHORT_ADDRESSES, short.size * 2);
++                let offset = shortOffset;
++
++                for (const address16 of short) {
++                    offset = shortData.writeUInt16LE(address16, offset);
++                }
++
++                const [extendedData, extendedOffset] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, extended.size * 8);
++                offset = extendedOffset;
++
++                for (const address64 of extended) {
++                    offset = extendedData.writeBigUInt64BE(address64, offset);
++                }
++
++                try {
++                    const shortHex = shortData.toString("hex");
++                    const extendedHex = extendedData.toString("hex");
++
++                    if (shortHex !== this.#srcMatchShort) {
++                        await this.setProperty(shortData);
++                        this.#srcMatchShort = shortHex;
++                    }
++
++                    if (extendedHex !== this.#srcMatchExtended) {
++                        await this.setProperty(extendedData);
++                        this.#srcMatchExtended = extendedHex;
++                    }
++                } catch (error) {
++                    logger.error(`Failed to write source match table: ${(error as Error).message}`, NS);
++                }
++            }
++        } finally {
++            this.#srcMatchWriting = false;
++        }
++    }
++
+     /**
+      * @returns [SPINEL_PROTOCOL_VERSION_THREAD_MAJOR, SPINEL_PROTOCOL_VERSION_THREAD_MINOR]
+      */
+@@ -677,11 +722,6 @@ export class OTRCPDriver {
+         await this.setProperty(writePropertyb(SpinelPropertyId.MAC_RX_ON_WHEN_IDLE_MODE, true));
+         await this.setProperty(writePropertyb(SpinelPropertyId.MAC_RAW_STREAM_ENABLED, true));
+ 
+-        // Manage the source-match table ourselves (see `updateSrcMatchTable`) instead of relying on the
+-        // RCP's default pending behaviour. The table is filled per-device as data becomes pending; it
+-        // starts empty after the reset performed during `start`.
+-        await this.setProperty(writePropertyb(SpinelPropertyId.MAC_SRC_MATCH_ENABLED, true));
+-
+         const txPower = await this.getPHYTXPower();
+         const radioRSSI = await this.getPHYRSSI();
+         this.context.rssiMin = await this.getPHYRXSensitivity();
+@@ -693,6 +733,16 @@ export class OTRCPDriver {
+             logger.debug(() => `PHY_CCA_THRESHOLD: ${error}`, NS);
+         }
+ 
++        try {
++            await this.setProperty(writePropertyb(SpinelPropertyId.MAC_SRC_MATCH_ENABLED, true));
++
++            this.#srcMatch = true;
++            this.#srcMatchShort = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_SHORT_ADDRESSES, 0)[0].toString("hex");
++            this.#srcMatchExtended = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 0)[0].toString("hex");
++        } catch (error) {
++            logger.info(`MAC_SRC_MATCH_ENABLED: ${error}, frame pending left to the RCP`, NS);
++        }
++
+         logger.info(
+             `======== Network started (PHY: txPower=${txPower}dBm rssi=${radioRSSI}dBm rxSensitivity=${this.context.rssiMin}dBm ccaThreshold=${ccaThreshold}dBm) ========`,
+             NS,
+@@ -830,6 +880,8 @@ export class OTRCPDriver {
+         this.#tidWaiters.clear();
+         // sends behind cleared waiters never settle, do not chain new ones to them
+         this.#streamRawTail = undefined;
++        this.#srcMatch = false;
++        this.#srcMatchWriting = false;
+ 
+         if (networkWasUp) {
+             // TODO: proper spinel/radio shutdown?
+diff --git a/src/zigbee-stack/mac-handler.ts b/src/zigbee-stack/mac-handler.ts
+index 086e8a4..3e38975 100644
+--- a/src/zigbee-stack/mac-handler.ts
++++ b/src/zigbee-stack/mac-handler.ts
+@@ -587,7 +587,7 @@ export class MACHandler {
+             } else {
+                 const addrTXs = this.#context.indirectTransmissions.get(address64);
+ 
+-                if (addrTXs !== undefined) {
++                if (addrTXs !== undefined && addrTXs.length > 0) {
+                     let tx = addrTXs.shift();
+ 
+                     // deal with expired tx by looking for first that isn't
+diff --git a/test/drivers/ot-rcp-driver.test.ts b/test/drivers/ot-rcp-driver.test.ts
+index b8a6346..f37dc1a 100644
+--- a/test/drivers/ot-rcp-driver.test.ts
++++ b/test/drivers/ot-rcp-driver.test.ts
+@@ -173,11 +173,11 @@ const FORM_FRAMES_SILABS = {
+     mac154PANId: "7e8c0636d98579727e",
+     macRxOnWhenIdleMode: "7e8d060000e68c7e",
+     macRawStreamEnabled: "7e8e06370108437e",
+-    macSrcMatchEnabled: "7e81068326011e807e",
+-    phyTxPowerGet: "7e8206257d338e417e",
+-    phyRSSIGet: "7e83062698864d7e",
+-    phyRXSensitivityGet: "7e8406279c5b457e",
+-    phyCCAThresholdGet: "7e850624b54bcf7e",
++    phyTxPowerGet: "7e8106257d3343647e",
++    phyRSSIGet: "7e820626983d517e",
++    phyRXSensitivityGet: "7e8306279c7a127e",
++    phyCCAThresholdGet: "7e840624b5f0d37e",
++    macSrcMatchEnabled: "7e850600003e697e",
+ };
+ /** OPENTHREAD/1.4.0-Koenkk-2025.2.1; CC13XX_CC26XX; Feb  3 2025 21:00:02 */
+ const FORM_FRAMES_TI = {
+@@ -189,11 +189,11 @@ const FORM_FRAMES_TI = {
+     mac154PANId: "7e8c0636d9c57d5d307e",
+     macRxOnWhenIdleMode: "7e8d060000e68c7e",
+     macRawStreamEnabled: "7e8e06370108437e",
+-    macSrcMatchEnabled: "7e81068326011e807e",
+-    phyTxPowerGet: "7e8206250539347e",
+-    phyRSSIGet: "7e830626efbe4a7e",
+-    phyRXSensitivityGet: "7e840627a682db7e",
+-    phyCCAThresholdGet: "7e850600022c4a7e",
++    phyTxPowerGet: "7e81062505f47d317e",
++    phyRSSIGet: "7e820626ef05567e",
++    phyRXSensitivityGet: "7e830627a6a38c7e",
++    phyCCAThresholdGet: "7e8406000297567e",
++    macSrcMatchEnabled: "7e850600003e697e",
+ };
+ // /** SL-OPENTHREAD/2.5.2.0_GitHub-1fceb225b; EFR32; Mar 19 2025 13:45:44 */
+ // const STOP_FRAMES_SILABS = {
+@@ -324,11 +324,11 @@ describe("OT RCP Driver", () => {
+                 frames.mac154PANId,
+                 frames.macRxOnWhenIdleMode,
+                 frames.macRawStreamEnabled,
+-                frames.macSrcMatchEnabled,
+                 frames.phyTxPowerGet,
+                 frames.phyRSSIGet,
+                 frames.phyRXSensitivityGet,
+                 frames.phyCCAThresholdGet,
++                frames.macSrcMatchEnabled,
+             ];
+ 
+             const writeSpy = vi.spyOn(driver.transport, "write");
+@@ -474,47 +474,6 @@ describe("OT RCP Driver", () => {
+             }
+         });
+ 
+-        it("syncs the source-match table with pending associations and non-empty indirect queues", async () => {
+-            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
+-            const pendingJoiner = 0x1122334455667788n;
+-            const indirectChild = 0x99aabbccddeeff00n;
+-            const idleChild = 0x0102030405060708n;
+-
+-            driver.context.pendingAssociations.set(pendingJoiner, { sendResp: async () => {}, timestamp: Date.now() });
+-            // non-empty queue -> data pending -> included
+-            driver.context.indirectTransmissions.set(indirectChild, [{ sendFrame: async () => true, timestamp: Date.now() }]);
+-            // empty queue -> nothing pending -> excluded
+-            driver.context.indirectTransmissions.set(idleChild, []);
+-
+-            await driver.updateSrcMatchTable();
+-
+-            expect(setPropertySpy).toHaveBeenCalledTimes(1);
+-
+-            const payload = setPropertySpy.mock.calls[0][0];
+-            const [, offset] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 0);
+-            // property id prefix matches
+-            expect(payload.subarray(0, offset)).toStrictEqual(writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 0)[0]);
+-
+-            const got = new Set<bigint>();
+-            for (let o = offset; o < payload.byteLength; o += 8) {
+-                got.add(payload.readBigUInt64BE(o));
+-            }
+-
+-            expect(got).toStrictEqual(new Set([pendingJoiner, indirectChild]));
+-        });
+-
+-        it("clears the source-match table when nothing is pending", async () => {
+-            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
+-
+-            await driver.updateSrcMatchTable();
+-
+-            expect(setPropertySpy).toHaveBeenCalledTimes(1);
+-            // property id only, no addresses
+-            const [emptySet, offset] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 0);
+-            expect(setPropertySpy.mock.calls[0][0]).toStrictEqual(emptySet);
+-            expect(setPropertySpy.mock.calls[0][0].byteLength).toStrictEqual(offset);
+-        });
+-
+         it("handles loading with given network params - first start", async () => {
+             const saveStateSpy = vi.spyOn(driver.context, "saveState");
+ 
+@@ -862,6 +821,109 @@ describe("OT RCP Driver", () => {
+             );
+         });
+ 
++        it("writes source match tables for pending associations and indirect queues", async () => {
++            await mockStart(driver);
++            await mockFormNetwork(driver);
++
++            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
++            const joiner64 = 0x1122334455667788n;
++            const child64 = 0x99aabbccddeeff00n;
++
++            driver.context.deviceTable.set(child64, {
++                address16: 0x1234,
++                capabilities: undefined,
++                authorized: true,
++                neighbor: true,
++                lastTransportedNetworkKeySeq: undefined,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++            driver.context.pendingAssociations.set(joiner64, { sendResp: async () => {}, timestamp: Date.now() });
++            driver.context.indirectTransmissions.set(child64, [{ sendFrame: async () => true, timestamp: Date.now() }]);
++            driver.context.indirectTransmissions.set(0x0102030405060708n, []);
++
++            await driver.updateSrcMatchTable();
++
++            const [short] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_SHORT_ADDRESSES, 2);
++            short.writeUInt16LE(0x1234, short.byteLength - 2);
++            const [extended] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 16);
++            extended.writeBigUInt64BE(joiner64, extended.byteLength - 16);
++            extended.writeBigUInt64BE(child64, extended.byteLength - 8);
++
++            expect(setPropertySpy.mock.calls).toStrictEqual([[short], [extended]]);
++
++            // unchanged short table not rewritten
++            driver.context.pendingAssociations.delete(joiner64);
++            await driver.updateSrcMatchTable();
++
++            const [extendedChild] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 8);
++            extendedChild.writeBigUInt64BE(child64, extendedChild.byteLength - 8);
++
++            expect(setPropertySpy).toHaveBeenCalledTimes(3);
++            expect(setPropertySpy).toHaveBeenLastCalledWith(extendedChild);
++
++            driver.context.indirectTransmissions.get(child64)!.length = 0;
++            await driver.updateSrcMatchTable();
++
++            expect(setPropertySpy.mock.calls.slice(3)).toStrictEqual([
++                [writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_SHORT_ADDRESSES, 0)[0]],
++                [writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 0)[0]],
++            ]);
++        });
++
++        it("coalesces source match updates while writing", async () => {
++            await mockStart(driver);
++            await mockFormNetwork(driver);
++
++            let release: () => void = () => {};
++            const setPropertySpy = vi.spyOn(driver, "setProperty").mockImplementationOnce(
++                async () =>
++                    await new Promise<void>((resolve) => {
++                        release = resolve;
++                    }),
++            );
++            setPropertySpy.mockResolvedValue();
++
++            driver.context.pendingAssociations.set(1n, { sendResp: async () => {}, timestamp: Date.now() });
++            const p1 = driver.updateSrcMatchTable();
++            driver.context.pendingAssociations.set(2n, { sendResp: async () => {}, timestamp: Date.now() });
++            const p2 = driver.updateSrcMatchTable();
++            driver.context.pendingAssociations.set(3n, { sendResp: async () => {}, timestamp: Date.now() });
++            const p3 = driver.updateSrcMatchTable();
++
++            await p2;
++            await p3;
++            release();
++            await p1;
++
++            const [extended] = writePropertyId(SpinelPropertyId.MAC_SRC_MATCH_EXTENDED_ADDRESSES, 24);
++            extended.writeBigUInt64BE(1n, extended.byteLength - 24);
++            extended.writeBigUInt64BE(2n, extended.byteLength - 16);
++            extended.writeBigUInt64BE(3n, extended.byteLength - 8);
++
++            expect(setPropertySpy).toHaveBeenCalledTimes(2);
++            expect(setPropertySpy).toHaveBeenLastCalledWith(extended);
++        });
++
++        it("leaves source match to the RCP when it rejects MAC_SRC_MATCH_ENABLED", async () => {
++            await mockStart(driver);
++            await mockFormNetwork(driver, false, {
++                ...FORM_FRAMES_SILABS,
++                macSrcMatchEnabled: makeSpinelLastStatus(5, SpinelStatus.PROP_NOT_FOUND).toString("hex"),
++            });
++
++            expect(driver.isNetworkUp).toStrictEqual(true);
++
++            const setPropertySpy = vi.spyOn(driver, "setProperty").mockResolvedValue();
++            driver.context.pendingAssociations.set(1n, { sendResp: async () => {}, timestamp: Date.now() });
++
++            await driver.updateSrcMatchTable();
++
++            expect(setPropertySpy).not.toHaveBeenCalled();
++        });
++
+         it("throws when trying to form network before state is loaded", async () => {
+             await expect(driver.formNetwork()).rejects.toThrow("Cannot form network before state is loaded");
+         });
+@@ -2260,7 +2322,7 @@ describe("OT RCP Driver", () => {
+ 
+             driver.transport.emit("data", makeSpinelStreamRaw(1, NET2_ASSOC_REQ_FROM_DEVICE));
+             await vi.advanceTimersByTimeAsync(10);
+-            // SRC_MATCH add (pending association) => OK
++            // SRC_MATCH extended (pending association) => OK
+             driver.transport.emit("data", makeSpinelLastStatus(nextTidFromStartup + 1));
+             await vi.advanceTimersByTimeAsync(10);
+             driver.transport.emit("data", makeSpinelStreamRaw(1, NET2_DATA_RQ_FROM_DEVICE));
+@@ -2271,7 +2333,7 @@ describe("OT RCP Driver", () => {
+             // TRANSPORT_KEY NWK => OK
+             driver.transport.emit("data", makeSpinelLastStatus(nextTidFromStartup + 3));
+             await vi.advanceTimersByTimeAsync(10);
+-            // SRC_MATCH remove (association poll handled) => OK
++            // SRC_MATCH extended (association done) => OK
+             driver.transport.emit("data", makeSpinelLastStatus(nextTidFromStartup + 4));
+             await vi.advanceTimersByTimeAsync(10);
+ 
+diff --git a/test/zigbee-stack/mac-handler.test.ts b/test/zigbee-stack/mac-handler.test.ts
+index e607c81..9b49bcf 100644
+--- a/test/zigbee-stack/mac-handler.test.ts
++++ b/test/zigbee-stack/mac-handler.test.ts
+@@ -241,6 +241,13 @@ describe("MACHandler", () => {
+             expect(result).toBeUndefined();
+             expect(mockContext.indirectTransmissions.get(dest64)?.length).toStrictEqual(1);
+             expect(mockCallbacks.onSendFrame).not.toHaveBeenCalled();
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
++
++            // queue already non-empty
++            await macHandler.sendFrame(2, payload, dest16, dest64);
++
++            expect(mockContext.indirectTransmissions.get(dest64)?.length).toStrictEqual(2);
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
+         });
+ 
+         it("should resolve dest64 from dest16 when checking for indirect transmission", async () => {
+@@ -416,6 +423,7 @@ describe("MACHandler", () => {
+ 
+             expect(mockContext.associate).toHaveBeenCalledWith(undefined, 0x00124b0098765432n, true, expect.any(Object), true, false);
+             expect(mockContext.pendingAssociations.has(0x00124b0098765432n)).toStrictEqual(true);
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
+         });
+ 
+         it("should process association request from known device (rejoin)", async () => {
+@@ -574,6 +582,7 @@ describe("MACHandler", () => {
+ 
+             expect(sendResp).toHaveBeenCalledOnce();
+             expect(mockContext.pendingAssociations.has(dest64)).toStrictEqual(false);
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
+         });
+ 
+         it("should delete expired pending association without sending", async () => {
+@@ -626,6 +635,12 @@ describe("MACHandler", () => {
+ 
+             expect(sendFrame).toHaveBeenCalledOnce();
+             expect(mockContext.indirectTransmissions.get(dest64)?.length).toStrictEqual(0);
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
++
++            // poll with nothing queued
++            await macHandler.processDataReq(Buffer.alloc(0), 0, macHeader);
++
++            expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
+         });
+ 
+         it("should skip expired indirect transmissions", async () => {

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: acknowledge APS commands in the command ACK format
+
+Without it the ACK to an APS command carries empty endpoint and cluster fields. Devices do not match it to their command and repeat the command until their retries run out (seen on a stock nRF Connect SDK router with Request-Key and Verify-Key).
+---
+ src/zigbee-stack/aps-handler.ts |  5 +--
+ test/compliance/aps.test.ts     | 62 +++++++++++++++++++++++++++++++++
+ 2 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/src/zigbee-stack/aps-handler.ts b/src/zigbee-stack/aps-handler.ts
+index b5082be..bd00d6e 100644
+--- a/src/zigbee-stack/aps-handler.ts
++++ b/src/zigbee-stack/aps-handler.ts
+@@ -872,7 +872,7 @@ export class APSHandler {
+      * SPEC COMPLIANCE NOTES:
+      * - ✅ Mirrors counter and cluster metadata per spec Table 4-10
+      * - ✅ Selects unicast delivery mode and suppresses retransmit (ackRequest=false)
+-     * - ✅ Reuses NWK/MAC sequence numbers from incoming frame to satisfy reliability requirements
++     * - ✅ Uses own NWK/MAC sequence numbers
+      * - ⚠️  Fragment ACK format limited to simple bitfield (supports first block only)
+      * - ⚠️  Does not retry failed acknowledgements; relies on NWK retransmissions
+      * DEVICE SCOPE: Coordinator, routers (N/A), end devices (N/A)
+@@ -923,7 +923,8 @@ export class APSHandler {
+             frameControl: {
+                 frameType: ZigbeeAPSFrameType.ACK,
+                 deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
+-                ackFormat: false,
++                // command frames have no endpoint addressing
++                ackFormat: apsHeader.frameControl.frameType === ZigbeeAPSFrameType.CMD,
+                 security: false,
+                 ackRequest: false,
+                 extendedHeader: ackNeedsFragmentInfo,
+diff --git a/test/compliance/aps.test.ts b/test/compliance/aps.test.ts
+index 4d6706e..0c253dd 100644
+--- a/test/compliance/aps.test.ts
++++ b/test/compliance/aps.test.ts
+@@ -823,6 +823,68 @@ describe("Zigbee 3.0 Application Support (APS) Layer Compliance", () => {
+             mockMACHandlerCallbacks.onSendFrame = vi.fn();
+         });
+ 
++        it("acknowledges APS commands in the command ACK format", async () => {
++            const device16 = 0x3457;
++            const device64 = 0x00124b00eeff0002n;
++            registerNeighborDevice(context, device16, device64);
++
++            const frames: Buffer[] = [];
++            mockMACHandlerCallbacks.onSendFrame = vi.fn((payload: Buffer) => {
++                frames.push(Buffer.from(payload));
++                return Promise.resolve();
++            });
++
++            await apsHandler.sendACK(
++                {
++                    frameControl: createMACFrameControl(MACFrameType.DATA, MACFrameAddressMode.SHORT, MACFrameAddressMode.SHORT),
++                    sequenceNumber: 0x7b,
++                    destinationPANId: netParams.panId,
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    source16: device16,
++                    commandId: undefined,
++                    fcs: 0,
++                },
++                {
++                    frameControl: {
++                        frameType: ZigbeeNWKFrameType.DATA,
++                        protocolVersion: ZigbeeNWKConsts.VERSION_2007,
++                        discoverRoute: ZigbeeNWKRouteDiscovery.SUPPRESS,
++                        multicast: false,
++                        security: true,
++                        sourceRoute: false,
++                        extendedDestination: false,
++                        extendedSource: true,
++                        endDeviceInitiator: false,
++                    },
++                    destination16: ZigbeeConsts.COORDINATOR_ADDRESS,
++                    source16: device16,
++                    source64: device64,
++                    radius: 5,
++                    seqNum: 0x56,
++                },
++                {
++                    frameControl: {
++                        frameType: ZigbeeAPSFrameType.CMD,
++                        deliveryMode: ZigbeeAPSDeliveryMode.UNICAST,
++                        ackFormat: false,
++                        security: true,
++                        ackRequest: true,
++                        extendedHeader: false,
++                    },
++                    counter: 0x34,
++                },
++            );
++
++            const { apsFrameControl, apsHeader: ackHeader } = decodeAPSFrame(decodeMACFramePayload(frames[0]!));
++
++            expect(apsFrameControl.frameType).toStrictEqual(ZigbeeAPSFrameType.ACK);
++            expect(apsFrameControl.ackFormat).toStrictEqual(true);
++            expect(ackHeader.counter).toStrictEqual(0x34);
++            expect(ackHeader.destEndpoint).toBeUndefined();
++
++            mockMACHandlerCallbacks.onSendFrame = vi.fn();
++        });
++
+         it("sends APS acknowledgments immediately, satisfying apsAckWaitDuration", async () => {
+             const device16 = 0x4567;
+             const device64 = 0x00124b00eeff0002n;

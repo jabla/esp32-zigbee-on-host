@@ -1,0 +1,89 @@
+name: image
+
+# Builds the app image on a tag v*.
+on:
+    push:
+        tags: ["v*"]
+
+permissions:
+    contents: read
+
+env:
+    IMAGE: ghcr.io/jabla/esp32-zigbee-on-host
+
+jobs:
+    prepare:
+        runs-on: ubuntu-latest
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+        steps:
+            - uses: actions/checkout@v7
+
+            - id: version
+              name: Check the app version against the tag
+              env:
+                  TAG: ${{ github.ref_name }}
+              run: |
+                  version=$(sed -n 's/^version: "\(.*\)"$/\1/p' ha-app/config.yaml)
+                  test "$version" = "${TAG#v}"
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+
+            - run: sh zoh/build.sh
+
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: dist
+                  path: zoh/dist
+
+    app:
+        needs: prepare
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+        strategy:
+            matrix:
+                include:
+                    - arch: amd64
+                      platform: linux/amd64
+                    - arch: aarch64
+                      platform: linux/arm64
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/download-artifact@v8
+              with:
+                  name: dist
+                  path: zoh/dist
+
+            - run: grep -v '^#' image/bases.env >> "$GITHUB_ENV"
+
+            - uses: docker/setup-buildx-action@v4
+
+            - uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            # COPY only, so no emulation for arm64
+            - uses: docker/build-push-action@v7
+              with:
+                  context: image
+                  build-contexts: dist=zoh/dist
+                  platforms: ${{ matrix.platform }}
+                  build-args: |
+                      BASE=${{ env[format('APP_IMAGE_{0}', matrix.arch)] }}
+                      ZOH=${{ env.ZOH }}
+                  tags: ${{ env.IMAGE }}-app-${{ matrix.arch }}:${{ needs.prepare.outputs.version }}
+                  labels: |
+                      io.hass.version=${{ needs.prepare.outputs.version }}
+                      io.hass.arch=${{ matrix.arch }}
+                      io.hass.type=addon
+                      org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+                      org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+                  push: true

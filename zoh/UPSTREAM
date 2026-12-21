@@ -1,0 +1,18 @@
+repo: https://github.com/Nerivec/zigbee-on-host
+commit: b3b4a631a8215f06807387a6c0de31f13f3c0be7 (v0.3.4)
+
+0001-fix-send-STREAM_RAW-frames-one-at-a-time.patch: https://github.com/Nerivec/zigbee-on-host/pull/176
+0002-fix-manage-RCP-source-match-table-so-association-ind.patch: https://github.com/Nerivec/zigbee-on-host/pull/126 by tostmann
+0003-fix-add-short-addresses-to-the-source-match-table.patch: not proposed yet, builds on 0002
+0004-feat-unique-Trust-Center-link-keys.patch: not proposed yet, alternative to https://github.com/Nerivec/zigbee-on-host/pull/157 by AlexeyVdovin
+0005-Treat-a-MAC-association-from-a-known-device-as-an-in.patch: https://github.com/Nerivec/zigbee-on-host/pull/158 by AlexeyVdovin (closed)
+0006-fix-queue-indirect-frames-only-for-own-rx-off-childr.patch: not proposed yet
+0007-Give-an-APS-acknowledgment-its-own-sequence-numbers-.patch: https://github.com/Nerivec/zigbee-on-host/pull/152 by AlexeyVdovin (closed)
+0008-fix-acknowledge-APS-commands-in-the-command-ACK-form.patch: not proposed yet
+0009-Ignore-a-device-left-report-for-an-address-the-devic.patch: https://github.com/Nerivec/zigbee-on-host/pull/154 by AlexeyVdovin (closed)
+0010-Unicast-the-route-reply-to-the-neighbour-that-sent-t.patch: https://github.com/Nerivec/zigbee-on-host/pull/146 by AlexeyVdovin (closed)
+0011-Refresh-the-source-route-entry-when-a-route-record-r.patch: https://github.com/Nerivec/zigbee-on-host/pull/145 by AlexeyVdovin (closed)
+0012-fix-keep-expired-and-failing-routes-as-fallback.patch: not proposed yet, builds on 0011
+0013-fix-build-link-status-routes-only-via-coordinator-ne.patch: not proposed yet
+0014-fix-answer-route-requests-only-for-the-coordinator.patch: not proposed yet, builds on 0010
+0015-fix-keep-the-source-route-on-a-many-to-one-route-fai.patch: not proposed yet

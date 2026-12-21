@@ -1,0 +1,48 @@
+name: Web flasher
+
+# Puts the web flasher with the images of the latest firmware release on GitHub Pages.
+# The site carries its own copy because release downloads have no CORS header.
+# Needs the Pages source "GitHub Actions" in the repository settings.
+on:
+  workflow_run:
+    workflows: [Firmware]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --json tagName --jq '[.[].tagName | select(startswith("firmware-v"))][0]')
+          gh release download "$tag" --pattern '*.factory.bin' --dir images
+          web/build.sh images "${tag#firmware-}" site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

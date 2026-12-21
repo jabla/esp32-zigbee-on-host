@@ -1,0 +1,7 @@
+# Spinel over USB-Serial-JTAG (the example's sdkconfig.ci.rcp_usb)
+CONFIG_OPENTHREAD_RCP_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# No build paths or times in the images: same sources, same bytes
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+# Sleeping devices with a frame waiting (default 20, the rest would silently miss theirs)
+CONFIG_IEEE802154_PENDING_TABLE_SIZE=100

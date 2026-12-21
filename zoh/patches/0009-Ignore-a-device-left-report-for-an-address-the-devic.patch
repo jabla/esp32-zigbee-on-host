@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexey Vdovin <alexyhomework@gmail.com>
+Subject: [PATCH] Ignore a device-left report for an address the device no
+ longer holds
+
+Taken from https://github.com/Nerivec/zigbee-on-host/pull/154. Both commits in one.
+---
+ src/zigbee-stack/aps-handler.ts       | 37 ++++++++++++
+ test/compliance/aps.test.ts           |  5 +-
+ test/zigbee-stack/aps-handler.test.ts | 81 +++++++++++++++++++++++++++
+ 3 files changed, 121 insertions(+), 2 deletions(-)
+
+diff --git a/src/zigbee-stack/aps-handler.ts b/src/zigbee-stack/aps-handler.ts
+index bd00d6e..be9a174 100644
+--- a/src/zigbee-stack/aps-handler.ts
++++ b/src/zigbee-stack/aps-handler.ts
+@@ -1780,6 +1780,43 @@ export class APSHandler {
+         } else if (status === ZigbeeAPSUpdateDeviceStatus.DEVICE_LEFT) {
+             // left
+             // TODO: according to spec, this is "informative" only, should not take any action?
++
++            // A third party's report can arrive after the device has already
++            // rejoined elsewhere under a new address -- a former parent ages the
++            // child out tens of seconds after it left. Removing by EUI64 then
++            // takes out the live device. Only a report naming the address the
++            // device holds now describes it.
++            const device = this.#context.deviceTable.get(device64);
++            const current16 = device?.address16;
++
++            if (current16 !== undefined && current16 !== device16) {
++                logger.debug(
++                    () => `<-~- APS Ignoring stale UPDATE_DEVICE[dev=${device16}:${device64} status=${status}], device is now ${current16}`,
++                    NS,
++                );
++
++                return offset;
++            }
++
++            // The address alone cannot tell a stale report from a current one
++            // when the device associated with the coordinator itself, because
++            // a known device is given its stored address back. So a child that
++            // a router granted an address to, and that never collected the
++            // response, joins here under that same address, and the router's
++            // later report of it names the address the device holds. A
++            // neighbour's own leave reaches the coordinator directly and is
++            // handled as a NWK leave, so a router's report adds nothing true
++            // about it.
++            if (device?.neighbor) {
++                logger.debug(
++                    () =>
++                        `<-~- APS Ignoring UPDATE_DEVICE[dev=${device16}:${device64} status=${status}] from ${nwkHeader.source16}, device is a neighbor`,
++                    NS,
++                );
++
++                return offset;
++            }
++
+             await this.#context.disassociate(device16, device64);
+         }
+ 
+diff --git a/test/compliance/aps.test.ts b/test/compliance/aps.test.ts
+index 0c253dd..5750f1e 100644
+--- a/test/compliance/aps.test.ts
++++ b/test/compliance/aps.test.ts
+@@ -65,7 +65,7 @@ import {
+ } from "../../src/zigbee-stack/stack-context.js";
+ import { NETDEF_EXTENDED_PAN_ID, NETDEF_NETWORK_KEY, NETDEF_PAN_ID, NETDEF_TC_KEY } from "../data.js";
+ import { createMACFrameControl } from "../utils.js";
+-import { captureMacFrame, type DecodedMACFrame, decodeMACFramePayload, NO_ACK_CODE, registerNeighborDevice } from "./utils.js";
++import { captureMacFrame, type DecodedMACFrame, decodeMACFramePayload, NO_ACK_CODE, registerDevice, registerNeighborDevice } from "./utils.js";
+ 
+ describe("Zigbee 3.0 Application Support (APS) Layer Compliance", () => {
+     let netParams: NetworkParameters;
+@@ -1503,7 +1503,8 @@ describe("Zigbee 3.0 Application Support (APS) Layer Compliance", () => {
+ 
+             const device16 = 0x3b66;
+             const device64 = 0x00124b00eeeef222n;
+-            registerNeighborDevice(context, device16, device64);
++            // A child of the reporting parent, not of the coordinator.
++            registerDevice(context, device16, device64, false);
+ 
+             const payload = Buffer.alloc(1 + 8 + 2 + 1);
+             let offset = 0;
+diff --git a/test/zigbee-stack/aps-handler.test.ts b/test/zigbee-stack/aps-handler.test.ts
+index 5b68e83..09362c6 100644
+--- a/test/zigbee-stack/aps-handler.test.ts
++++ b/test/zigbee-stack/aps-handler.test.ts
+@@ -2315,6 +2315,87 @@ describe("APS Handler", () => {
+         routeSpy.mockRestore();
+     });
+ 
++    describe("Update Device: device left", () => {
++        const parentMac = { frameControl: {}, source16: 0x1a2b, source64: 0x00124b0000007105n } as MACHeader;
++        const parentNwk = { frameControl: {}, source16: 0x1a2b, source64: 0x00124b0000007105n } as ZigbeeNWKHeader;
++        const device64 = 0x00124b0000007106n;
++
++        const deviceLeft = (device16: number): Buffer => {
++            const payload = Buffer.alloc(11);
++            let offset = payload.writeBigUInt64LE(device64, 0);
++            offset = payload.writeUInt16LE(device16, offset);
++            payload.writeUInt8(0x02, offset); // Device Left
++
++            return payload;
++        };
++
++        it("ignores a report naming an address the device no longer holds", async () => {
++            // The device left from 0x3c4d and rejoined straight away as 0x5e6f;
++            // its former parent reports the old address gone 30 s later.
++            mockContext.deviceTable.set(device64, {
++                address16: 0x5e6f,
++                capabilities: undefined,
++                authorized: true,
++                neighbor: true,
++                lastTransportedNetworkKeySeq: undefined,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++
++            await apsHandler.processUpdateDevice(deviceLeft(0x3c4d), 0, parentMac, parentNwk, {} as ZigbeeAPSHeader);
++
++            expect(mockContext.disassociate).not.toHaveBeenCalled();
++        });
++
++        it("ignores a report about a neighbor, even naming its current address", async () => {
++            // A router granted the device 0x3c4d and reported the join; the
++            // device never collected the response, associated with the
++            // coordinator instead and was given 0x3c4d back. The router ages
++            // it out later.
++            mockContext.deviceTable.set(device64, {
++                address16: 0x3c4d,
++                capabilities: undefined,
++                authorized: true,
++                neighbor: true,
++                lastTransportedNetworkKeySeq: undefined,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++
++            await apsHandler.processUpdateDevice(deviceLeft(0x3c4d), 0, parentMac, parentNwk, {} as ZigbeeAPSHeader);
++
++            expect(mockContext.disassociate).not.toHaveBeenCalled();
++        });
++
++        it("acts on a report naming the device's current address", async () => {
++            mockContext.deviceTable.set(device64, {
++                address16: 0x3c4d,
++                capabilities: undefined,
++                authorized: true,
++                neighbor: false,
++                lastTransportedNetworkKeySeq: undefined,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++
++            await apsHandler.processUpdateDevice(deviceLeft(0x3c4d), 0, parentMac, parentNwk, {} as ZigbeeAPSHeader);
++
++            expect(mockContext.disassociate).toHaveBeenCalledWith(0x3c4d, device64);
++        });
++
++        it("acts on a report for a device it has no entry for", async () => {
++            await apsHandler.processUpdateDevice(deviceLeft(0x3c4d), 0, parentMac, parentNwk, {} as ZigbeeAPSHeader);
++
++            expect(mockContext.disassociate).toHaveBeenCalledWith(0x3c4d, device64);
++        });
++    });
++
+     it("skips source route updates when parent short address is unknown", async () => {
+         const macHeader = { frameControl: {}, source64: 0x00124b0000007102n } as MACHeader;
+         const nwkHeader = { frameControl: {}, source64: 0x00124b0000007102n } as ZigbeeNWKHeader;

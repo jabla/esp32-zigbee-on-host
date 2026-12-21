@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexey Vdovin <alexyhomework@gmail.com>
+Subject: [PATCH] Treat a MAC association from a known device as an initial
+ join
+
+Taken from https://github.com/Nerivec/zigbee-on-host/pull/158.
+---
+ src/zigbee-stack/mac-handler.ts               | 28 ++++++--
+ test/compliance/mac.test.ts                   | 69 +++++++++++++++++++
+ test/compliance/tc-link-key-staleness.test.ts | 43 +++++++++++-
+ test/zigbee-stack/mac-handler.test.ts         |  6 +-
+ 4 files changed, 138 insertions(+), 8 deletions(-)
+
+diff --git a/src/zigbee-stack/mac-handler.ts b/src/zigbee-stack/mac-handler.ts
+index 3e38975..5a73ab1 100644
+--- a/src/zigbee-stack/mac-handler.ts
++++ b/src/zigbee-stack/mac-handler.ts
+@@ -313,9 +313,9 @@ export class MACHandler {
+      * SPEC COMPLIANCE NOTES (IEEE 802.15.4-2015 #6.3.1):
+      * - ✅ Correctly extracts capabilities byte from payload
+      * - ✅ Validates presence of source64 (mandatory per spec)
+-     * - ✅ Enforces associationPermit flag for initial joins (PAN access denied when false)
++     * - ✅ Enforces associationPermit flag for every association (PAN access denied when false), known device or not
+      * - ✅ Calls context associate to handle higher-layer processing
+-     * - ✅ Determines initial join vs rejoin by checking if device is known
++     * - ✅ Treats every association as an initial join; a known device keeps its address
+      * - ✅ Stores pending association in map for DATA_REQ retrieval
+      * - ✅ Pending association includes sendResp callback and timestamp
+      * - ✅  SPEC COMPLIANCE: Association response is indirect transmission
+@@ -343,13 +343,33 @@ export class MACHandler {
+             const device = this.#context.deviceTable.get(macHeader.source64);
+             const address16 = device?.address16;
+             const decodedCap = decodeMACCapabilities(capabilities);
++            // An association is an initial join whatever the device table
++            // holds. 05-3474-23 Table 3-69 maps a MAC association to "Standard
++            // Device Unsecured Join"; a rejoin is the NWK Rejoin command
++            // (#4.6.3.3), handled in processRejoinReq. A device that associates
++            // after leaving has cleared its security material (#3.6.1.11.4),
++            // so the network key must go out again, and a previous
++            // incarnation's link key must not be kept.
++            //
++            // Reading an authorized entry as a rejoin sent no Transport Key,
++            // kept the old link key and ignored the permit flag, so a device
++            // whose leave went unheard could never join again.
++            //
++            // A known device keeps its address: the allow override does what a
++            // router's UPDATE_DEVICE unsecured join already does (see
++            // processUpdateDevice). Without it, an initial join from an
++            // authorized entry lands in the address-conflict branch meant for
++            // the NWK Commissioning Request. The deny override is checked
++            // first, so #3.6.1.6.1.3 still refuses anyone while the permit is
++            // off.
+             const [status, newAddress16, requiresTransportKey] = await this.#context.associate(
+                 address16,
+                 macHeader.source64,
+-                !device?.authorized /* rejoin only if was previously authorized */,
++                true /* initial join */,
+                 decodedCap,
+                 true /* neighbor */,
+-                address16 === undefined && !this.#context.associationPermit,
++                !this.#context.associationPermit,
++                device !== undefined,
+             );
+ 
+             this.#context.pendingAssociations.set(macHeader.source64, {
+diff --git a/test/compliance/mac.test.ts b/test/compliance/mac.test.ts
+index e966ad5..f024a34 100644
+--- a/test/compliance/mac.test.ts
++++ b/test/compliance/mac.test.ts
+@@ -983,6 +983,75 @@ describe("IEEE 802.15.4-2020 MAC Layer Compliance", () => {
+             expect(context.deviceTable.has(device64)).toStrictEqual(false);
+         });
+ 
++        /**
++         * A device that left without the coordinator hearing it is still
++         * recorded as authorized, with the current network key marked as
++         * delivered. It has cleared its security material, so it associates.
++         */
++        function seedAuthorizedDevice(address16: number): void {
++            context.deviceTable.set(device64, {
++                address16,
++                capabilities: undefined,
++                authorized: true,
++                neighbor: true,
++                lastTransportedNetworkKeySeq: netParams.networkKeySequenceNumber,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++            context.address16ToAddress64.set(address16, device64);
++        }
++
++        it("treats an association from an authorized device as an initial join and sends the network key", async () => {
++            // 05-3474-23 Table 3-69: a MAC association is a Standard Device Unsecured Join
++            seedAuthorizedDevice(0x4321);
++            context.allowJoins(60, true);
++
++            await macHandler.processCommand(Buffer.from([defaultCapabilities]), buildAssocHeader());
++
++            const pending = context.pendingAssociations.get(device64);
++            expect(pending).not.toBeUndefined();
++
++            const sendCommandSpy = vi.spyOn(macHandler, "sendCommand").mockResolvedValue(true);
++
++            await pending!.sendResp();
++
++            const payload = sendCommandSpy.mock.calls[0][4];
++            // the known device keeps its address, as it does joining through a router
++            expect(payload.readUInt16LE(0)).toStrictEqual(0x4321);
++            expect(payload.readUInt8(2)).toStrictEqual(MACAssociationStatus.SUCCESS);
++            expect(mockMACHandlerCallbacks.onAPSSendTransportKeyNWK).toHaveBeenCalledTimes(1);
++            expect(mockMACHandlerCallbacks.onAPSSendTransportKeyNWK).toHaveBeenCalledWith(
++                0x4321,
++                netParams.networkKey,
++                netParams.networkKeySequenceNumber,
++                device64,
++            );
++            expect(context.deviceTable.get(device64)!.authorized).toStrictEqual(false);
++        });
++
++        it("denies an association from an authorized device when joins are not permitted", async () => {
++            // IEEE 802.15.4-2020 §6.3.3 / 05-3474-23 #3.6.1.6.1.3: macAssociationPermit FALSE -> PAN_ACCESS_DENIED
++            seedAuthorizedDevice(0x4321);
++            const sendCommandSpy = vi.spyOn(macHandler, "sendCommand").mockResolvedValue(true);
++
++            await macHandler.processCommand(Buffer.from([defaultCapabilities]), buildAssocHeader());
++
++            const pending = context.pendingAssociations.get(device64);
++            expect(pending).not.toBeUndefined();
++
++            await pending!.sendResp();
++
++            const payload = sendCommandSpy.mock.calls[0][4];
++            expect(payload.readUInt16LE(0)).toStrictEqual(0xffff);
++            expect(payload.readUInt8(2)).toStrictEqual(MACAssociationStatus.PAN_ACCESS_DENIED);
++            expect(mockMACHandlerCallbacks.onAPSSendTransportKeyNWK).not.toHaveBeenCalled();
++            // a refused association changes nothing about the recorded device
++            expect(context.deviceTable.get(device64)!.authorized).toStrictEqual(true);
++            expect(context.deviceTable.get(device64)!.address16).toStrictEqual(0x4321);
++        });
++
+         it("serves pending association responses within indirect transmission timeout", async () => {
+             context.allowJoins(60, true);
+             const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.15);
+diff --git a/test/compliance/tc-link-key-staleness.test.ts b/test/compliance/tc-link-key-staleness.test.ts
+index 3c2abed..8041247 100644
+--- a/test/compliance/tc-link-key-staleness.test.ts
++++ b/test/compliance/tc-link-key-staleness.test.ts
+@@ -38,6 +38,7 @@ describe("Stale trust centre link keys", () => {
+     let netParams: NetworkParameters;
+     let saveDir: string;
+     let context: StackContext;
++    let macHandler: MACHandler;
+     let apsHandler: APSHandler;
+ 
+     const capabilities: MACCapabilities = {
+@@ -93,7 +94,7 @@ describe("Stale trust centre link keys", () => {
+         context = new StackContext(stackContextCallbacks, join(saveDir, "zoh.save"), netParams);
+         await context.loadState();
+ 
+-        const macHandler = new MACHandler(context, macCallbacks, NO_ACK_CODE);
++        macHandler = new MACHandler(context, macCallbacks, NO_ACK_CODE);
+         const nwkHandler = new NWKHandler(context, macHandler, nwkCallbacks);
+         apsHandler = new APSHandler(context, macHandler, nwkHandler, apsCallbacks);
+     });
+@@ -155,6 +156,46 @@ describe("Stale trust centre link keys", () => {
+         expect(await verifyAsFactoryResetDevice(assigned16, device64)).toStrictEqual(0x00);
+     });
+ 
++    it("accepts the proof when the previous incarnation is still recorded as authorized", async () => {
++        const device64 = 0x00124b00ffee0606n;
++        const previous16 = 0x2468;
++
++        context.trustCenterPolicies.issueUniqueTCLinkKeys = true;
++
++        // The device left without the trust centre hearing it: its entry is
++        // still there, authorized, the network key marked as delivered, and
++        // its unique key kept.
++        context.deviceTable.set(device64, {
++            address16: previous16,
++            capabilities,
++            authorized: true,
++            neighbor: true,
++            lastTransportedNetworkKeySeq: netParams.networkKeySequenceNumber,
++            recentLQAs: [],
++            incomingNWKFrameCounter: undefined,
++            endDeviceTimeout: undefined,
++            linkStatusMisses: 0,
++        });
++        context.address16ToAddress64.set(previous16, device64);
++        context.setAppLinkKey(device64, netParams.eui64, Buffer.from("0f0e0d0c0b0a09080706050403020100", "hex"));
++
++        // Factory reset, it associates with the coordinator as its parent.
++        context.allowJoins(60, true);
++
++        const macHeader = { frameControl: {}, source64: device64 } as MACHeader;
++
++        await macHandler.processAssocReq(Buffer.from([0x8e]), 0, macHeader);
++
++        // 0xad SECURITY_FAILURE is the defect: the association was taken for a
++        // rejoin, so the stale unique key survived it.
++        expect(await verifyAsFactoryResetDevice(previous16, device64)).toStrictEqual(0x00);
++
++        const device = context.deviceTable.get(device64)!;
++
++        expect(device.address16).toStrictEqual(previous16);
++        expect(device.authorized).toStrictEqual(false);
++    });
++
+     it("still accepts the proof when no previous key was ever issued", async () => {
+         const device64 = 0x00124b00ffee0505n;
+ 
+diff --git a/test/zigbee-stack/mac-handler.test.ts b/test/zigbee-stack/mac-handler.test.ts
+index 9b49bcf..cc2ffb4 100644
+--- a/test/zigbee-stack/mac-handler.test.ts
++++ b/test/zigbee-stack/mac-handler.test.ts
+@@ -421,12 +421,12 @@ describe("MACHandler", () => {
+             const data = Buffer.from([0x8e]); // capabilities: rxOnWhenIdle=true, deviceType=FFD, powerSource=mains, securityCapability=true, allocateAddress=true
+             await macHandler.processAssocReq(data, 0, macHeader);
+ 
+-            expect(mockContext.associate).toHaveBeenCalledWith(undefined, 0x00124b0098765432n, true, expect.any(Object), true, false);
++            expect(mockContext.associate).toHaveBeenCalledWith(undefined, 0x00124b0098765432n, true, expect.any(Object), true, false, false);
+             expect(mockContext.pendingAssociations.has(0x00124b0098765432n)).toStrictEqual(true);
+             expect(mockCallbacks.onSrcMatchUpdate).toHaveBeenCalledOnce();
+         });
+ 
+-        it("should process association request from known device (rejoin)", async () => {
++        it("should process association request from known device as an initial join that keeps its address", async () => {
+             mockContext.allowJoins(0xfe, true);
+ 
+             const dest64 = 0x00124b0098765432n;
+@@ -457,7 +457,7 @@ describe("MACHandler", () => {
+             const data = Buffer.from([0x8e]);
+             await macHandler.processAssocReq(data, 0, macHeader);
+ 
+-            expect(mockContext.associate).toHaveBeenCalledWith(dest16, dest64, false, expect.any(Object), true, false);
++            expect(mockContext.associate).toHaveBeenCalledWith(dest16, dest64, true, expect.any(Object), true, false, true);
+         });
+ 
+         it("should handle association request without source64", async () => {

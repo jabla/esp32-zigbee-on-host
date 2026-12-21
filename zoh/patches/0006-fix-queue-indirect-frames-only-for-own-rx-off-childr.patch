@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: queue indirect frames only for own rx-off children
+
+Without it an end device behind a router gets a coordinator queue from its saved capabilities. Its frames wait for polls that never come.
+
+A device that joins or rejoins through a router or at the coordinator now gets its queue dropped or created.
+---
+ src/zigbee-stack/stack-context.ts       | 14 ++---
+ test/compliance/integration.test.ts     |  5 ++
+ test/compliance/nwk.test.ts             |  5 ++
+ test/drivers/ot-rcp-driver.test.ts      |  8 +--
+ test/zigbee-stack/stack-context.test.ts | 71 +++++++++++++++++++++++++
+ 5 files changed, 93 insertions(+), 10 deletions(-)
+
+diff --git a/src/zigbee-stack/stack-context.ts b/src/zigbee-stack/stack-context.ts
+index d253f78..7e427b0 100644
+--- a/src/zigbee-stack/stack-context.ts
++++ b/src/zigbee-stack/stack-context.ts
+@@ -1245,7 +1245,7 @@ export class StackContext {
+                 });
+                 this.address16ToAddress64.set(address16, address64);
+ 
+-                if (decodedCap && !decodedCap.rxOnWhenIdle) {
++                if (neighbor && decodedCap && !decodedCap.rxOnWhenIdle) {
+                     this.indirectTransmissions.set(address64, []);
+                 }
+ 
+@@ -1559,11 +1559,6 @@ export class StackContext {
+                 });
+                 this.address16ToAddress64.set(newAddress16, source64!);
+ 
+-                // `processUpdateDevice` has no `capabilities` info, device is joined through router, so, no indirect tx for coordinator
+-                if (capabilities && !capabilities.rxOnWhenIdle) {
+-                    this.indirectTransmissions.set(source64!, []);
+-                }
+-
+                 requiresTransportKey = true;
+             } else {
+                 // update records on rejoin in case anything has changed (like neighbor for routing)
+@@ -1578,6 +1573,13 @@ export class StackContext {
+                 }
+             }
+ 
++            // indirect transmission only for own rx-off children, a device may have moved to or from a router
++            if (!neighbor || !capabilities || capabilities.rxOnWhenIdle) {
++                this.indirectTransmissions.delete(source64!);
++            } else if (initialJoin || !this.indirectTransmissions.has(source64!)) {
++                this.indirectTransmissions.set(source64!, []);
++            }
++
+             // force saving after device change
+             await this.savePeriodicState();
+         }
+diff --git a/test/compliance/integration.test.ts b/test/compliance/integration.test.ts
+index 5fb8d26..5f41e00 100644
+--- a/test/compliance/integration.test.ts
++++ b/test/compliance/integration.test.ts
+@@ -1242,6 +1242,9 @@ describe("Integration and End-to-End Compliance", () => {
+ 
+             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
+ 
++            // rx-off child: response waits for its poll
++            expect(frames).toHaveLength(0);
++            await context.indirectTransmissions.get(device64)!.shift()!.sendFrame();
+             expect(frames).toHaveLength(1);
+             const decoded = decodeNwkCommandFromMac(frames[0]!, context.netParams.eui64);
+             const { nwkPayload } = decoded;
+@@ -1309,6 +1312,8 @@ describe("Integration and End-to-End Compliance", () => {
+ 
+             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
+ 
++            // rx-off child: response waits for its poll
++            await context.indirectTransmissions.get(device64)!.shift()!.sendFrame();
+             expect(frames).toHaveLength(1);
+             const decoded = decodeNwkCommandFromMac(frames[0]!, context.netParams.eui64);
+             expect(decoded.nwkFrameControl.security).toStrictEqual(true);
+diff --git a/test/compliance/nwk.test.ts b/test/compliance/nwk.test.ts
+index 18c1211..315e227 100644
+--- a/test/compliance/nwk.test.ts
++++ b/test/compliance/nwk.test.ts
+@@ -1954,6 +1954,11 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+ 
+             await nwkHandler.processCommand(payload, macHeader, nwkHeader);
+ 
++            // rx-off children get the response on their next poll
++            for (const txs of context.indirectTransmissions.values()) {
++                await txs.shift()?.sendFrame();
++            }
++
+             expect(frames).toHaveLength(1);
+             const macFrame = decodeMACFramePayload(frames[0]!);
+             const { nwkFrameControl, nwkPayload } = decodeNWKFromMacFrame(macFrame, true);
+diff --git a/test/drivers/ot-rcp-driver.test.ts b/test/drivers/ot-rcp-driver.test.ts
+index c51b4bc..29d0788 100644
+--- a/test/drivers/ot-rcp-driver.test.ts
++++ b/test/drivers/ot-rcp-driver.test.ts
+@@ -577,7 +577,7 @@ describe("OT RCP Driver", () => {
+                 address16: 9674,
+                 capabilities: structuredClone(COMMON_RFD_MAC_CAP),
+                 authorized: true,
+-                neighbor: false,
++                neighbor: true,
+                 lastTransportedNetworkKeySeq: undefined,
+                 recentLQAs: [],
+                 incomingNWKFrameCounter: undefined,
+@@ -665,7 +665,7 @@ describe("OT RCP Driver", () => {
+                 address16: 9674,
+                 capabilities: structuredClone(COMMON_RFD_MAC_CAP),
+                 authorized: true,
+-                neighbor: false,
++                neighbor: true,
+                 lastTransportedNetworkKeySeq: undefined,
+                 recentLQAs: [],
+                 incomingNWKFrameCounter: undefined,
+@@ -1065,7 +1065,7 @@ describe("OT RCP Driver", () => {
+             expect(newAddr16).toStrictEqual(network16);
+             expect(driver.context.deviceTable.get(network64)).toBeDefined();
+             expect(driver.context.address16ToAddress64.get(network16)).toBeDefined();
+-            expect(driver.context.indirectTransmissions.get(network64)).toBeDefined();
++            expect(driver.context.indirectTransmissions.get(network64)).toBeUndefined();
+             expect(driver.context.sourceRouteTable.get(network16)).toBeUndefined();
+             expect(driver.context.pendingAssociations.get(network64)).toBeUndefined();
+ 
+@@ -1383,7 +1383,7 @@ describe("OT RCP Driver", () => {
+             expect(newAddr16).toStrictEqual(network16);
+             expect(driver.context.deviceTable.get(network64)).toBeDefined();
+             expect(driver.context.address16ToAddress64.get(network16)).toBeDefined();
+-            expect(driver.context.indirectTransmissions.get(network64)).toBeDefined();
++            expect(driver.context.indirectTransmissions.get(network64)).toBeUndefined();
+             expect(driver.context.sourceRouteTable.get(network16)).toBeUndefined();
+             expect(driver.context.pendingAssociations.get(network64)).toBeUndefined();
+ 
+diff --git a/test/zigbee-stack/stack-context.test.ts b/test/zigbee-stack/stack-context.test.ts
+index a193f1b..4c20d56 100644
+--- a/test/zigbee-stack/stack-context.test.ts
++++ b/test/zigbee-stack/stack-context.test.ts
+@@ -333,6 +333,77 @@ describe("StackContext", () => {
+         });
+     });
+ 
++    describe("indirect transmission", () => {
++        const child64 = 0x00124b00aabbcc02n;
++        const rxOffCaps: MACCapabilities = {
++            alternatePANCoordinator: false,
++            deviceType: 0,
++            powerSource: 0,
++            rxOnWhenIdle: false,
++            securityCapability: false,
++            allocateAddress: true,
++        };
++
++        it("queues only for own rx-off children", async () => {
++            const routerChild64 = 0x00124b00aabbcc03n;
++
++            for (const [address64, address16, neighbor] of [
++                [child64, 0x1111, true],
++                [routerChild64, 0x2222, false],
++            ] as const) {
++                context.deviceTable.set(address64, {
++                    address16,
++                    capabilities: rxOffCaps,
++                    authorized: true,
++                    neighbor,
++                    lastTransportedNetworkKeySeq: undefined,
++                    recentLQAs: [],
++                    incomingNWKFrameCounter: undefined,
++                    endDeviceTimeout: undefined,
++                    linkStatusMisses: 0,
++                });
++            }
++
++            await context.saveState();
++
++            const reloaded = new StackContext(mockStackContextCallbacks, join(saveDir, "zoh.save"), createNetParams());
++            await reloaded.loadState();
++
++            expect([...reloaded.indirectTransmissions.keys()]).toStrictEqual([child64]);
++        });
++
++        it("moves the queue with the device on rejoin", async () => {
++            context.deviceTable.set(child64, {
++                address16: 0x1111,
++                capabilities: rxOffCaps,
++                authorized: true,
++                neighbor: true,
++                lastTransportedNetworkKeySeq: undefined,
++                recentLQAs: [],
++                incomingNWKFrameCounter: undefined,
++                endDeviceTimeout: undefined,
++                linkStatusMisses: 0,
++            });
++            context.address16ToAddress64.set(0x1111, child64);
++            context.indirectTransmissions.set(child64, []);
++
++            // through a router (Update Device)
++            await context.associate(0x1111, child64, false, undefined, false, false, true);
++
++            expect(context.indirectTransmissions.has(child64)).toStrictEqual(false);
++
++            // back at the coordinator
++            await context.associate(0x1111, child64, false, rxOffCaps, true);
++
++            expect(context.indirectTransmissions.get(child64)).toStrictEqual([]);
++
++            // joins again through a router (Update Device)
++            await context.associate(0x1111, child64, true, undefined, false, false, true);
++
++            expect(context.indirectTransmissions.has(child64)).toStrictEqual(false);
++        });
++    });
++
+     describe("RSSI/LQI ranges", () => {
+         it("should allow modifying ranges", () => {
+             context.rssiMin = -90;

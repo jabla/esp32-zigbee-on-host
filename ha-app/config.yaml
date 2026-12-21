@@ -1,0 +1,60 @@
+# The official Zigbee2MQTT app config with the patched zigbee-on-host image.
+# Own data_path: the network data of the official app stays untouched.
+name: Zigbee2MQTT with zigbee-on-host (ESP32)
+version: "0.1.0"
+slug: zigbee2mqtt_zoh
+description: Zigbee2MQTT build with patched zigbee-on-host for ESP32-C6 and ESP32-H2 radios
+url: https://github.com/jabla/esp32-zigbee-on-host
+stage: experimental
+image: ghcr.io/jabla/esp32-zigbee-on-host-app-{arch}
+arch:
+  - aarch64
+  - amd64
+uart: true
+udev: true
+startup: application
+services:
+  - mqtt:need
+hassio_api: true
+boot: auto
+init: false
+ingress: true
+timeout: 30
+panel_icon: mdi:zigbee
+map:
+  - type: share
+    read_only: false
+  - type: homeassistant_config
+    read_only: false
+    path: /config
+  - type: app_config
+    read_only: false
+    path: /addon_config
+  - type: ssl
+    read_only: true
+ports:
+  8099/tcp: null
+ports_description:
+  8099/tcp: Frontend tcp-listen port
+options:
+  data_path: /config/zigbee2mqtt_zoh
+  mqtt: {}
+  serial:
+    adapter: zoh
+schema:
+  data_path: str
+  mqtt:
+    server: str?
+    ca: str?
+    key: str?
+    cert: str?
+    user: str?
+    password: str?
+    base_topic: str?
+  serial:
+    port: device(subsystem=tty)?
+    adapter: match(zstack|deconz|zigate|ezsp|ember|zboss|zoh)?
+    baudrate: int?
+    rtscts: bool?
+  watchdog: str?
+  force_onboarding: bool?

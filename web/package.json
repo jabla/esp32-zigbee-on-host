@@ -1,0 +1,8 @@
+{
+  "name": "esp32-zigbee-on-host-web-flasher",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "esp-web-tools": "10.5.2"
+  }
+}

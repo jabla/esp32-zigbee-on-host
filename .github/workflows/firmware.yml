@@ -1,0 +1,57 @@
+name: Firmware
+
+# Builds the RCP images of all boards with firmware/build.sh on the pinned ESP-IDF.
+# A tag firmware-v* publishes them as a GitHub release. The web flasher (pages.yml) follows it.
+on:
+  push:
+    tags: ["firmware-v*"]
+  pull_request:
+    paths: [firmware/**, .github/workflows/firmware.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: ESP-IDF
+        run: firmware/build.sh get-idf "$RUNNER_TEMP/esp-idf"
+      - name: Images
+        run: |
+          . "$RUNNER_TEMP/esp-idf/export.sh" > /dev/null
+          firmware/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: firmware/dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write # gh release create
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: firmware
+          path: dist
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Built from:"
+            echo
+            echo '```'
+            cat dist/build-info.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md dist/*

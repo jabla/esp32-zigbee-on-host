@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: keep expired and failing routes as fallback
+
+Without it an expired route is dropped and a few MAC NO_ACKs at one relay purge every route through it. Frames to a device that is not a neighbor then go out directly and always fail until a new route record arrives.
+
+Such routes are now used when no healthy one exists, expired ones before those with a failed relay. Using one triggers a many-to-one route request. A device that becomes a neighbor loses its old route.
+
+hasSourceRoute has no caller left and is removed.
+---
+ src/zigbee-stack/nwk-handler.ts         | 102 +++++++---------------
+ src/zigbee-stack/stack-context.ts       |   5 ++
+ test/compliance/nwk.test.ts             |  19 ++--
+ test/drivers/ot-rcp-driver.test.ts      |  53 +++--------
+ test/zigbee-stack/nwk-handler.test.ts   | 111 +++++++++++++++++-------
+ test/zigbee-stack/stack-context.test.ts |   4 +
+ 6 files changed, 141 insertions(+), 153 deletions(-)
+
+diff --git a/src/zigbee-stack/nwk-handler.ts b/src/zigbee-stack/nwk-handler.ts
+index fa18148..899e631 100644
+--- a/src/zigbee-stack/nwk-handler.ts
++++ b/src/zigbee-stack/nwk-handler.ts
+@@ -241,7 +241,7 @@ export class NWKHandler {
+     /**
+      * Finds the best source route to the destination.
+      * Implements route aging, failure tracking, and intelligent route selection.
+-     * Entries with expired routes or too many failures will be purged.
++     * Expired routes and routes with a failed relay are used only when no other is left. Routes with too many failures are purged.
+      * Bails early if destination16 is broadcast.
+      * Throws if both 16/64 are undefined or if destination is unknown (not in device table).
+      * Throws if no route and device is not neighbor.
+@@ -336,16 +336,20 @@ export class NWKHandler {
+ 
+         const now = Date.now();
+         const validEntries: SourceRouteTableEntry[] = [];
++        // fallback, a direct send to a non-neighbor always fails: expired routes first, then those with a failed relay
++        const expiredEntries: SourceRouteTableEntry[] = [];
++        const failedEntries: SourceRouteTableEntry[] = [];
+ 
+         // filter out expired and blacklisted routes
+         for (const entry of sourceRouteEntries) {
++            let expired = false;
++
+             if (!ignoreStale) {
+                 const age = now - entry.lastUpdated;
+ 
+-                // remove expired routes
+                 if (age > CONFIG_NWK_ROUTE_EXPIRY_TIME) {
+                     logger.debug(() => `Route to ${destination16}:${destination64} expired (age=${age}ms)`, NS);
+-                    continue;
++                    expired = true;
+                 }
+             }
+ 
+@@ -361,7 +365,7 @@ export class NWKHandler {
+             }
+ 
+             // check if any relay has too many NO_ACK
+-            let relayFailed = false;
++            let relayFailed = entry.lastUpdated === 0; // set by `markRouteFailure`
+ 
+             for (const relay of entry.relayAddresses) {
+                 const macNoACKs = this.#context.macNoACKs.get(relay);
+@@ -373,11 +377,16 @@ export class NWKHandler {
+                 }
+             }
+ 
+-            if (relayFailed) {
+-                continue;
+-            }
++            (relayFailed ? failedEntries : expired ? expiredEntries : validEntries).push(entry);
++        }
++
++        if (validEntries.length === 0) {
++            validEntries.push(...(expiredEntries.length > 0 ? expiredEntries : failedEntries));
+ 
+-            validEntries.push(entry);
++            if (validEntries.length > 0) {
++                // refresh through route records
++                setImmediate(this.sendPeriodicManyToOneRouteRequest.bind(this));
++            }
+         }
+ 
+         // update the source route table
+@@ -465,12 +474,12 @@ export class NWKHandler {
+      *
+      * SPEC COMPLIANCE NOTES:
+      * - ✅ Increments failure counter and triggers Many-to-One route discovery after threshold
+-     * - ✅ Purges routes that rely on failed relay as required for repair
++     * - ✅ Expires routes that rely on the failed relay
+      * - ✅ Supports explicit repair trigger (e.g., NWK_STATUS link failure)
+      * DEVICE SCOPE: Coordinator, routers (N/A)
+      *
+      * @param destination16 Network address of the destination
+-     * @param triggerRepair If true, will purge routes using this destination as relay and trigger MTORR
++     * @param triggerRepair If true, will expire routes using this destination as relay and trigger MTORR
+      */
+     public markRouteFailure(destination16: number, triggerRepair = false): void {
+         const entries = this.#context.sourceRouteTable.get(destination16);
+@@ -481,30 +490,20 @@ export class NWKHandler {
+ 
+             logger.debug(() => `Route to ${destination16} failed (failureCount=${entry.failureCount})`, NS);
+ 
+-            // if blacklisted or explicit repair requested, purge and trigger MTORR
++            // if blacklisted or explicit repair requested, expire related routes and trigger MTORR
+             if (triggerRepair || entry.failureCount >= CONFIG_NWK_ROUTE_MAX_FAILURES) {
+                 logger.warning(
+-                    `Route to ${destination16} ${triggerRepair ? "requires repair" : `blacklisted after ${entry.failureCount} failures`}, purging related routes and forcing discovery`,
++                    `Route to ${destination16} ${triggerRepair ? "requires repair" : `blacklisted after ${entry.failureCount} failures`}, expiring related routes and forcing discovery`,
+                     NS,
+                 );
+ 
+-                // purge all routes using this destination as a relay
+-                for (const [addr16, routeEntries] of this.#context.sourceRouteTable) {
+-                    const filteredEntries: SourceRouteTableEntry[] = [];
+-
+-                    for (let i = 0; i < routeEntries.length; i++) {
+-                        const entry = routeEntries[i];
+-
+-                        if (!entry.relayAddresses.includes(destination16)) {
+-                            filteredEntries.push(entry);
++                // expire routes using this destination as a relay: fallback only, dropped once a fresh route exists
++                for (const routeEntries of this.#context.sourceRouteTable.values()) {
++                    for (const routeEntry of routeEntries) {
++                        if (routeEntry.relayAddresses.includes(destination16)) {
++                            routeEntry.lastUpdated = 0;
+                         }
+                     }
+-
+-                    if (filteredEntries.length === 0) {
+-                        this.#context.sourceRouteTable.delete(addr16);
+-                    } else if (filteredEntries.length !== routeEntries.length) {
+-                        this.#context.sourceRouteTable.set(addr16, filteredEntries);
+-                    }
+                 }
+ 
+                 // remove direct routes to the target as well
+@@ -539,46 +538,6 @@ export class NWKHandler {
+         };
+     }
+ 
+-    /**
+-     * 05-3474-23 #3.6.3.3
+-     *
+-     * Check if a source route already exists in the table
+-     *
+-     * SPEC COMPLIANCE NOTES:
+-     * - ✅ Compares relay hop list and cost to detect duplicate paths before insertion
+-     * - ✅ Accepts optional pre-fetched entry array to avoid redundant map lookups
+-     * - ⚠️  Formally spec route table holds single entry per destination; this helper assumes multi-entry model
+-     * DEVICE SCOPE: Coordinator, routers (N/A)
+-     */
+-    public hasSourceRoute(address16: number, newEntry: SourceRouteTableEntry, existingEntries?: SourceRouteTableEntry[]): boolean {
+-        if (!existingEntries) {
+-            existingEntries = this.#context.sourceRouteTable.get(address16);
+-
+-            if (!existingEntries) {
+-                return false;
+-            }
+-        }
+-
+-        for (const existingEntry of existingEntries) {
+-            if (newEntry.pathCost === existingEntry.pathCost && newEntry.relayAddresses.length === existingEntry.relayAddresses.length) {
+-                let matching = true;
+-
+-                for (let i = 0; i < newEntry.relayAddresses.length; i++) {
+-                    if (newEntry.relayAddresses[i] !== existingEntry.relayAddresses[i]) {
+-                        matching = false;
+-                        break;
+-                    }
+-                }
+-
+-                if (matching) {
+-                    return true;
+-                }
+-            }
+-        }
+-
+-        return false;
+-    }
+-
+     /**
+      * 05-3474-23 #3.6.3.3 (Source routing tables)
+      *
+@@ -586,16 +545,15 @@ export class NWKHandler {
+      *
+      * A device that keeps confirming the same path must keep that path alive: without refreshing `lastUpdated`,
+      * the entry ages out of `findBestSourceRoute` after CONFIG_NWK_ROUTE_EXPIRY_TIME while the device is still
+-     * reporting it, and every frame to that destination falls back to direct until discovery runs again.
++     * reporting it.
+      *
+      * SPEC COMPLIANCE NOTES:
+      * - ✅ Matches on the relay hop list, which is the identity of a path; refreshes cost, age and failure count on a match
+-     * - ✅ Accepts optional pre-fetched entry array to avoid redundant map lookups
+      * - ⚠️  Formally spec route table holds single entry per destination; this helper assumes multi-entry model
+      * DEVICE SCOPE: Coordinator, routers (N/A)
+      */
+-    public upsertSourceRoute(address16: number, newEntry: SourceRouteTableEntry, existingEntries?: SourceRouteTableEntry[]): void {
+-        const entries = existingEntries ?? this.#context.sourceRouteTable.get(address16);
++    public upsertSourceRoute(address16: number, newEntry: SourceRouteTableEntry): void {
++        const entries = this.#context.sourceRouteTable.get(address16);
+ 
+         if (entries === undefined) {
+             this.#context.sourceRouteTable.set(address16, [newEntry]);
+@@ -1102,7 +1060,7 @@ export class NWKHandler {
+             target16 = data.readUInt16LE(offset);
+             offset += 2;
+ 
+-            // mark route as failed with repair - this will purge routes using target as relay and trigger MTORR once
++            // mark route as failed with repair - this will expire routes using target as relay and trigger MTORR once
+             this.markRouteFailure(target16, true);
+         } else if (status === ZigbeeNWKStatus.ADDRESS_CONFLICT) {
+             // In case of an address conflict, it SHALL contain the offending network address.
+diff --git a/src/zigbee-stack/stack-context.ts b/src/zigbee-stack/stack-context.ts
+index 7e427b0..5854d06 100644
+--- a/src/zigbee-stack/stack-context.ts
++++ b/src/zigbee-stack/stack-context.ts
+@@ -1573,6 +1573,11 @@ export class StackContext {
+                 }
+             }
+ 
++            if (neighbor) {
++                // from now on direct, a route from before would still win
++                this.sourceRouteTable.delete(newAddress16);
++            }
++
+             // indirect transmission only for own rx-off children, a device may have moved to or from a router
+             if (!neighbor || !capabilities || capabilities.rxOnWhenIdle) {
+                 this.indirectTransmissions.delete(source64!);
+diff --git a/test/compliance/nwk.test.ts b/test/compliance/nwk.test.ts
+index 315e227..a445f71 100644
+--- a/test/compliance/nwk.test.ts
++++ b/test/compliance/nwk.test.ts
+@@ -717,7 +717,7 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             expect(context.macNoACKs.get(failingChild16)).toStrictEqual(1);
+         });
+ 
+-        it("purges failing routes and notifies the concentrator when a link failure is reported", async () => {
++        it("purges failing routes, keeps dependent routes as fallback and notifies the concentrator when a link failure is reported", async () => {
+             vi.useFakeTimers();
+             const failingRelay = 0x3344;
+             const dependentDest16 = 0x8899;
+@@ -759,11 +759,12 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             vi.runAllTimers();
+ 
+             expect(context.sourceRouteTable.has(failingChild16)).toStrictEqual(false);
+-            expect(context.sourceRouteTable.has(dependentDest16)).toStrictEqual(false);
++            expect(context.sourceRouteTable.get(dependentDest16)).toStrictEqual([dependentEntry]);
++            expect(dependentEntry.lastUpdated).toStrictEqual(0);
+             expect(sendMTORR).toHaveBeenCalled();
+         });
+ 
+-        it("expires stale routes and schedules discovery for non-neighbor destinations", () => {
++        it("keeps using a stale route when no fresh one exists and schedules discovery", () => {
+             vi.useFakeTimers();
+             const distant16 = 0x99aa;
+             const distant64 = 0x00124b00aabbccddn;
+@@ -796,10 +797,10 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             const [relayIndex, relays, pathCost] = nwkHandler.findBestSourceRoute(distant16, distant64);
+             vi.runAllTimers();
+ 
+-            expect(relayIndex).toBeUndefined();
+-            expect(relays).toBeUndefined();
+-            expect(pathCost).toBeUndefined();
+-            expect(context.sourceRouteTable.has(distant16)).toStrictEqual(false);
++            expect(relayIndex).toStrictEqual(1);
++            expect(relays).toStrictEqual([0x2222, 0x3333]);
++            expect(pathCost).toStrictEqual(4);
++            expect(context.sourceRouteTable.get(distant16)).toStrictEqual([expiredEntry]);
+             expect(sendMTORR).toHaveBeenCalled();
+         });
+     });
+@@ -1657,7 +1658,7 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             ["LINK_FAILURE (0x02)", ZigbeeNWKStatus.LINK_FAILURE],
+             ["SOURCE_ROUTE_FAILURE (0x0b)", ZigbeeNWKStatus.SOURCE_ROUTE_FAILURE],
+             ["MANY_TO_ONE_ROUTE_FAILURE (0x0c)", ZigbeeNWKStatus.MANY_TO_ONE_ROUTE_FAILURE],
+-        ])("purges routes and triggers repair on %s", async (_label, status) => {
++        ])("purges target routes, expires dependent routes and triggers repair on %s", async (_label, status) => {
+             vi.useFakeTimers();
+             const target16 = 0x7788;
+             const dependent16 = 0x8899;
+@@ -1670,7 +1671,7 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             await vi.runAllTimersAsync();
+ 
+             expect(context.sourceRouteTable.has(target16)).toStrictEqual(false);
+-            expect(context.sourceRouteTable.has(dependent16)).toStrictEqual(false);
++            expect(context.sourceRouteTable.get(dependent16)?.[0].lastUpdated).toStrictEqual(0);
+             expect(repairSpy).toHaveBeenCalledTimes(1);
+ 
+             repairSpy.mockRestore();
+diff --git a/test/drivers/ot-rcp-driver.test.ts b/test/drivers/ot-rcp-driver.test.ts
+index 29d0788..966672f 100644
+--- a/test/drivers/ot-rcp-driver.test.ts
++++ b/test/drivers/ot-rcp-driver.test.ts
+@@ -3580,16 +3580,15 @@ describe("OT RCP Driver", () => {
+             expect(remaining[0].relayAddresses).toStrictEqual([0x6, 0x7, 0x8]);
+             expect(remaining[0].pathCost).toStrictEqual(4);
+ 
+-            //-- too many NO_ACK, no more route
++            //-- too many NO_ACK on every route, kept as fallback
+             driver.context.macNoACKs.set(0x8, 4);
+             await vi.advanceTimersByTimeAsync(6000); // past concentrator min time
+-            // All routes filtered out, MTORR triggered because device is not a neighbor
+-            expect(driver.nwkHandler.findBestSourceRoute(0x6887, undefined)).toStrictEqual([undefined, undefined, undefined]);
++            expect(driver.nwkHandler.findBestSourceRoute(0x6887, undefined)).toStrictEqual([2, [0x6, 0x7, 0x8], 4]);
+             await vi.advanceTimersByTimeAsync(10); // flush
+-            // MTORR called once more when no valid routes remain for non-neighbor
++            // MTORR called once more to refresh the route
+             expect(sendPeriodicManyToOneRouteRequestSpy).toHaveBeenCalledTimes(2);
+             expect(sendRouteReqSpy).toHaveBeenCalledTimes(2);
+-            expect(driver.context.sourceRouteTable.get(0x6887)).toBeUndefined();
++            expect(driver.context.sourceRouteTable.get(0x6887)).toHaveLength(1);
+ 
+             //--- received LINK_STATUS indicating direct link to coordinator available
+             expect(driver.context.deviceTable.get(driver.context.address16ToAddress64.get(0x6887)!)!.neighbor).toStrictEqual(false);
+@@ -3601,36 +3600,12 @@ describe("OT RCP Driver", () => {
+             );
+             await vi.advanceTimersByTimeAsync(10); // flush
+             const finalRoute = driver.context.sourceRouteTable.get(0x6887)!;
+-            expect(finalRoute).toHaveLength(1);
+-            expect(finalRoute[0].relayAddresses).toStrictEqual([]);
+-            expect(finalRoute[0].pathCost).toStrictEqual(1);
++            expect(finalRoute).toHaveLength(2);
++            expect(finalRoute[1].relayAddresses).toStrictEqual([]);
++            expect(finalRoute[1].pathCost).toStrictEqual(1);
+             expect(driver.context.deviceTable.get(driver.context.address16ToAddress64.get(0x6887)!)!.neighbor).toStrictEqual(true);
+         });
+ 
+-        it("checks if source route exists in entries for a given device", () => {
+-            driver.context.sourceRouteTable.set(0x4b8e, [
+-                createTestSourceRouteEntry([1, 2], 3),
+-                createTestSourceRouteEntry([11, 22], 3),
+-                createTestSourceRouteEntry([33, 22, 44], 4),
+-                createTestSourceRouteEntry([], 1),
+-            ]);
+-            const existingEntries = driver.context.sourceRouteTable.get(0x4b8e)!;
+-
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([], 1), existingEntries)).toStrictEqual(true);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([], 2), existingEntries)).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([1, 2], 3), existingEntries)).toStrictEqual(true);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([2, 1], 3), existingEntries)).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([1, 2], 2), existingEntries)).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([3], 2), existingEntries)).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([4, 5], 3), existingEntries)).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([1, 2], 3))).toStrictEqual(true);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([2, 1], 3))).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([1, 2], 2))).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([3], 2))).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x4b8e, createTestSourceRouteEntry([4, 5], 3))).toStrictEqual(false);
+-            expect(driver.nwkHandler.hasSourceRoute(0x12345, createTestSourceRouteEntry([4, 5], 3))).toStrictEqual(false);
+-        });
+-
+         it("handles source routing errors", async () => {
+             await fillSourceRouteTableFromRequests();
+ 
+@@ -3744,10 +3719,10 @@ describe("OT RCP Driver", () => {
+                 { frameControl: {}, source16: 0x9ed5, source64: 5149013578478658n } as ZigbeeNWKHeader,
+             );
+ 
+-            // route should be purged immediately on first failure (with triggerRepair=true)
+-            expect(driver.context.sourceRouteTable.get(0x9ed5)).toBeUndefined();
++            // route via the failed relay expires at once (with triggerRepair=true), kept as fallback
++            expect(driver.context.sourceRouteTable.get(0x9ed5)![0].lastUpdated).toStrictEqual(0);
+             // calling findBestSourceRoute will also attempt to trigger MTORR
+-            expect(driver.nwkHandler.findBestSourceRoute(0x9ed5, undefined)).toStrictEqual([undefined, undefined, undefined]);
++            expect(driver.nwkHandler.findBestSourceRoute(0x9ed5, undefined)).toStrictEqual([0, [0x91d2], 2]);
+             await vi.advanceTimersByTimeAsync(10); // flush
+ 
+             expect(sendPeriodicManyToOneRouteRequestSpy).toHaveBeenCalledTimes(2); // processStatus + findBestSourceRoute
+@@ -4087,7 +4062,7 @@ describe("OT RCP Driver", () => {
+             expect(sendPeriodicManyToOneRouteRequestSpy).toHaveBeenCalledTimes(1);
+         });
+ 
+-        it("purges routes using failed node as relay", async () => {
++        it("expires routes using failed node as relay", async () => {
+             // create routes where 0x91d2 is used as a relay
+             driver.context.sourceRouteTable.set(0x6887, [createTestSourceRouteEntry([0x91d2, 0x0001], 3)]);
+             driver.context.sourceRouteTable.set(0x9ed5, [createTestSourceRouteEntry([0x91d2], 2)]);
+@@ -4107,9 +4082,9 @@ describe("OT RCP Driver", () => {
+             );
+             await vi.advanceTimersByTimeAsync(10);
+ 
+-            // routes using 0x91d2 as relay should be purged
+-            expect(driver.context.sourceRouteTable.has(0x6887)).toStrictEqual(false); // used 0x91d2 as relay
+-            expect(driver.context.sourceRouteTable.has(0x9ed5)).toStrictEqual(false); // used 0x91d2 as relay
++            // routes using 0x91d2 as relay should be expired, kept as fallback
++            expect(driver.context.sourceRouteTable.get(0x6887)![0].lastUpdated).toStrictEqual(0);
++            expect(driver.context.sourceRouteTable.get(0x9ed5)![0].lastUpdated).toStrictEqual(0);
+             expect(driver.context.sourceRouteTable.has(0x91d2)).toStrictEqual(false); // direct route purged
+             expect(driver.context.sourceRouteTable.has(0x4b8e)).toStrictEqual(true); // didn't use 0x91d2
+ 
+diff --git a/test/zigbee-stack/nwk-handler.test.ts b/test/zigbee-stack/nwk-handler.test.ts
+index 28e61ef..79a452e 100644
+--- a/test/zigbee-stack/nwk-handler.test.ts
++++ b/test/zigbee-stack/nwk-handler.test.ts
+@@ -161,14 +161,20 @@ describe("NWK Handler", () => {
+             expect(relayAddresses).toEqual([0x0003]);
+         });
+ 
+-        it("should filter expired routes", () => {
++        it("should drop expired routes when a fresh one exists", () => {
+             const device16 = 0x1234;
+             const device64 = 0x00124b0012345678n;
+ 
+             // Add address mapping
+             mockContext.address16ToAddress64.set(device16, device64);
+ 
+-            // Add expired route (> 10 minutes old)
++            const fresh = {
++                relayAddresses: [0x0002],
++                pathCost: 3,
++                lastUpdated: Date.now(),
++                failureCount: 0,
++                lastUsed: undefined,
++            };
+             mockContext.sourceRouteTable.set(device16, [
+                 {
+                     relayAddresses: [0x0001],
+@@ -177,13 +183,14 @@ describe("NWK Handler", () => {
+                     failureCount: 0,
+                     lastUsed: undefined,
+                 },
++                fresh,
+             ]);
+ 
+             const [relayIndex, relayAddresses] = nwkHandler.findBestSourceRoute(device16, device64);
+ 
+-            // Should not find expired route
+-            expect(relayIndex).toBeUndefined();
+-            expect(relayAddresses).toBeUndefined();
++            expect(relayIndex).toStrictEqual(0);
++            expect(relayAddresses).toStrictEqual([0x0002]);
++            expect(mockContext.sourceRouteTable.get(device16)).toStrictEqual([fresh]);
+         });
+ 
+         it("should filter blacklisted routes", () => {
+@@ -211,6 +218,67 @@ describe("NWK Handler", () => {
+             expect(relayAddresses).toBeUndefined();
+         });
+ 
++        it("should keep a route via a failing relay as fallback", async () => {
++            const sendMTORRSpy = vi.spyOn(nwkHandler, "sendPeriodicManyToOneRouteRequest").mockResolvedValue();
++            const device16 = 0x1234;
++            const device64 = 0x00124b0012345678n;
++            const viaFailing = nwkHandler.createSourceRouteEntry([0x0001], 2);
++
++            mockContext.address16ToAddress64.set(device16, device64);
++            mockContext.sourceRouteTable.set(device16, [viaFailing]);
++            mockContext.macNoACKs.set(0x0001, 1);
++
++            // only route: used and kept, refresh requested
++            expect(nwkHandler.findBestSourceRoute(device16, device64)).toStrictEqual([0, [0x0001], 2]);
++            expect(mockContext.sourceRouteTable.get(device16)).toStrictEqual([viaFailing]);
++
++            await new Promise((resolve) => setImmediate(resolve));
++
++            expect(sendMTORRSpy).toHaveBeenCalledTimes(1);
++
++            // healthy route wins, failing one dropped
++            const healthy = nwkHandler.createSourceRouteEntry([0x0002], 3);
++            mockContext.sourceRouteTable.get(device16)!.push(healthy);
++
++            expect(nwkHandler.findBestSourceRoute(device16, device64)).toStrictEqual([0, [0x0002], 3]);
++            expect(mockContext.sourceRouteTable.get(device16)).toStrictEqual([healthy]);
++        });
++
++        it("should prefer an expired route over one with a failed relay", () => {
++            vi.spyOn(nwkHandler, "sendPeriodicManyToOneRouteRequest").mockResolvedValue();
++            const device16 = 0x1234;
++            const device64 = 0x00124b0012345678n;
++            const failed = nwkHandler.createSourceRouteEntry([0x0001], 2);
++            const expired = nwkHandler.createSourceRouteEntry([0x0002], 3);
++            failed.lastUpdated = 0;
++            expired.lastUpdated = Date.now() - 360000;
++
++            mockContext.address16ToAddress64.set(device16, device64);
++            mockContext.sourceRouteTable.set(device16, [failed, expired]);
++
++            expect(nwkHandler.findBestSourceRoute(device16, device64)).toStrictEqual([0, [0x0002], 3]);
++        });
++
++        it("should keep routes via a blacklisted relay usable", () => {
++            vi.spyOn(nwkHandler, "sendPeriodicManyToOneRouteRequest").mockResolvedValue();
++            const relay16 = 0x3300;
++            const device16 = 0x4400;
++            const device64 = 0x00124b0000004400n;
++
++            mockContext.address16ToAddress64.set(device16, device64);
++            mockContext.sourceRouteTable.set(relay16, [nwkHandler.createSourceRouteEntry([], 3)]);
++            mockContext.sourceRouteTable.set(device16, [nwkHandler.createSourceRouteEntry([relay16], 4)]);
++
++            // 3 MAC NO_ACKs to the relay
++            for (let i = 1; i <= 3; i++) {
++                mockContext.macNoACKs.set(relay16, i);
++                nwkHandler.markRouteFailure(relay16);
++            }
++
++            expect(mockContext.sourceRouteTable.has(relay16)).toStrictEqual(false);
++            expect(nwkHandler.findBestSourceRoute(device16, device64)).toStrictEqual([0, [relay16], 4]);
++        });
++
+         it("should mark route success", () => {
+             const device16 = 0x1234;
+ 
+@@ -1271,29 +1339,6 @@ describe("NWK Handler", () => {
+ 
+             expect(mockMACHandler.sendFrame).toHaveBeenCalled();
+         });
+-
+-        it("should detect duplicate source route entries", () => {
+-            const device16 = 0x1234;
+-
+-            const entry1 = {
+-                relayAddresses: [0x0001, 0x0002],
+-                pathCost: 3,
+-                lastUpdated: Date.now(),
+-                failureCount: 0,
+-                lastUsed: undefined,
+-            };
+-
+-            const entry2 = {
+-                relayAddresses: [0x0001, 0x0002],
+-                pathCost: 3,
+-                lastUpdated: Date.now(),
+-                failureCount: 0,
+-                lastUsed: undefined,
+-            };
+-
+-            const isDuplicate = nwkHandler.hasSourceRoute(device16, entry2, [entry1]);
+-            expect(isDuplicate).toStrictEqual(true);
+-        });
+     });
+ 
+     it("routes link power delta through processCommand", async () => {
+@@ -1411,7 +1456,7 @@ describe("NWK Handler", () => {
+         sendRouteReplySpy.mockRestore();
+     });
+ 
+-    it("purges relay references while retaining alternate routes", async () => {
++    it("expires relay references while retaining alternate routes", async () => {
+         vi.spyOn(nwkHandler, "sendPeriodicManyToOneRouteRequest").mockResolvedValue();
+ 
+         const failingDest = 0x2200;
+@@ -1448,10 +1493,10 @@ describe("NWK Handler", () => {
+ 
+         await new Promise((resolve) => setImmediate(resolve));
+ 
+-        const filtered = mockContext.sourceRouteTable.get(0x4400);
+-        expect(filtered).toBeDefined();
+-        expect(filtered).toHaveLength(1);
+-        expect(filtered?.[0].relayAddresses).toEqual([0x5500]);
++        const kept = mockContext.sourceRouteTable.get(0x4400);
++        expect(kept).toHaveLength(2);
++        expect(kept?.[0].lastUpdated).toStrictEqual(0);
++        expect(kept?.[1].lastUpdated).toStrictEqual(now);
+     });
+ 
+     it("stores route record using IEEE source when short address missing", async () => {
+diff --git a/test/zigbee-stack/stack-context.test.ts b/test/zigbee-stack/stack-context.test.ts
+index 4c20d56..07e5228 100644
+--- a/test/zigbee-stack/stack-context.test.ts
++++ b/test/zigbee-stack/stack-context.test.ts
+@@ -393,8 +393,12 @@ describe("StackContext", () => {
+             expect(context.indirectTransmissions.has(child64)).toStrictEqual(false);
+ 
+             // back at the coordinator
++            context.sourceRouteTable.set(0x1111, [
++                { relayAddresses: [0x2222], pathCost: 2, lastUpdated: Date.now(), failureCount: 0, lastUsed: undefined },
++            ]);
+             await context.associate(0x1111, child64, false, rxOffCaps, true);
+ 
++            expect(context.sourceRouteTable.has(0x1111)).toStrictEqual(false);
+             expect(context.indirectTransmissions.get(child64)).toStrictEqual([]);
+ 
+             // joins again through a router (Update Device)

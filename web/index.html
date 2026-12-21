@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32-zigbee-on-host web flasher</title>
+<meta name="description" content="Flash an ESP32-C6 or ESP32-H2 as a Zigbee radio for zigbee-on-host from the browser.">
+<script type="module" src="esp-web-tools/install-button.js"></script>
+<style>
+  :root { color-scheme: light dark; --line: #8886; }
+  body { margin: 0 auto; max-width: 44em; padding: 2em 1em; font: 16px/1.55 system-ui, sans-serif; }
+  h1 { font-size: 1.6rem; }
+  .board {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5em 1em;
+    padding: 0.8em 0; border-top: 1px solid var(--line);
+  }
+  .board span { display: block; opacity: 0.75; }
+  .boards { border-bottom: 1px solid var(--line); }
+  button { font: inherit; padding: 0.3em 1.2em; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>Flash the Zigbee radio</h1>
+<p>Installs the radio firmware for
+  <a href="https://github.com/jabla/esp32-zigbee-on-host">esp32-zigbee-on-host</a> over USB. Needs Chrome or Firefox
+  151+ on a computer.</p>
+<ol>
+  <li>Connect the board by USB. If it has two ports, use the one marked USB, not UART.</li>
+  <li>Select <b>Install</b> next to your board. <b>This overwrites everything on the board.</b></li>
+  <li>Unplug the board when the installation is complete. Then plug it into your Home Assistant machine.</li>
+</ol>
+
+<div class="boards">
+  <div class="board">
+    <div><b>XIAO ESP32-C6</b><span>Onboard antenna</span></div>
+    <esp-web-install-button manifest="xiao-esp32c6.json">
+      <button slot="activate">Install</button><i slot="unsupported">Not possible in this browser</i>
+    </esp-web-install-button>
+  </div>
+  <div class="board">
+    <div><b>XIAO ESP32-C6</b><span>External antenna on the U.FL connector</span></div>
+    <esp-web-install-button manifest="xiao-esp32c6-ext.json">
+      <button slot="activate">Install</button><i slot="unsupported">Not possible in this browser</i>
+    </esp-web-install-button>
+  </div>
+  <div class="board">
+    <div><b>Other ESP32-C6 boards</b><span>Without an antenna switch</span></div>
+    <esp-web-install-button manifest="esp32c6.json">
+      <button slot="activate">Install</button><i slot="unsupported">Not possible in this browser</i>
+    </esp-web-install-button>
+  </div>
+  <div class="board">
+    <div><b>ESP32-H2 boards</b></div>
+    <esp-web-install-button manifest="esp32h2.json">
+      <button slot="activate">Install</button><i slot="unsupported">Not possible in this browser</i>
+    </esp-web-install-button>
+  </div>
+</div>
+
+<p>On Linux, your user needs access to the port: group <code>dialout</code> on Debian and Ubuntu, <code>uucp</code> on
+  Arch.</p>
+</body>
+</html>

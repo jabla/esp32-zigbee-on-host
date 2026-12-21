@@ -1,0 +1,14 @@
+menu "XIAO ESP32-C6 RF switch"
+
+    choice XIAO_C6_RF_ANTENNA
+        prompt "Antenna"
+        default XIAO_C6_RF_ANTENNA_ONBOARD
+
+        config XIAO_C6_RF_ANTENNA_ONBOARD
+            bool "Onboard ceramic antenna"
+
+        config XIAO_C6_RF_ANTENNA_EXTERNAL
+            bool "External antenna on the U.FL connector"
+    endchoice
+
+endmenu

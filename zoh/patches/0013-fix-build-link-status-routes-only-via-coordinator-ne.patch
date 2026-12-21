@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jabla <jabla@users.noreply.github.com>
+Subject: [PATCH] fix: build link status routes only via coordinator neighbors
+
+Without it a link status from a router adds routes to it through every neighbor it lists, including devices the coordinator does not know or cannot hear. Frames sent on such a route never arrive.
+---
+ src/zigbee-stack/nwk-handler.ts |  7 +++++++
+ test/compliance/nwk.test.ts     | 22 ++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/src/zigbee-stack/nwk-handler.ts b/src/zigbee-stack/nwk-handler.ts
+index 899e631..6794fc5 100644
+--- a/src/zigbee-stack/nwk-handler.ts
++++ b/src/zigbee-stack/nwk-handler.ts
+@@ -1469,6 +1469,13 @@ export class NWKHandler {
+                 if (address === ZigbeeConsts.COORDINATOR_ADDRESS) {
+                     // if neighbor is coordinator, update device table
+                     device.neighbor = true;
++                } else {
++                    const relay64 = this.#context.address16ToAddress64.get(address);
++
++                    // relay only via a known device the coordinator hears
++                    if (relay64 === undefined || this.#context.deviceTable.get(relay64)?.neighbor !== true) {
++                        continue;
++                    }
+                 }
+ 
+                 // use the incoming cost as the path cost (represents link quality from the neighbor's perspective)
+diff --git a/test/compliance/nwk.test.ts b/test/compliance/nwk.test.ts
+index a445f71..be261d2 100644
+--- a/test/compliance/nwk.test.ts
++++ b/test/compliance/nwk.test.ts
+@@ -2278,6 +2278,8 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             const router16 = 0x4567;
+             const router64 = 0x00124b00aa55cc88n;
+             registerNeighborDevice(context, router16, router64);
++            registerNeighborDevice(context, 0x5010, 0x00124b00aa555010n);
++            registerNeighborDevice(context, 0x5020, 0x00124b00aa555020n);
+             const device = context.deviceTable.get(router64)!;
+             device.neighbor = false;
+ 
+@@ -2293,6 +2295,26 @@ describe("Zigbee 3.0 Network Layer (NWK) Compliance", () => {
+             expect(relayAddresses).toStrictEqual([0x5010]);
+             expect(pathCost).toStrictEqual(2);
+         });
++
++        it("adds link status routes only via known coordinator neighbors", async () => {
++            const router16 = 0x4568;
++            const router64 = 0x00124b00aa55cc89n;
++            registerNeighborDevice(context, router16, router64);
++            registerNeighborDevice(context, 0x5030, 0x00124b00aa555030n);
++            registerNeighborDevice(context, 0x5040, 0x00124b00aa555040n);
++            context.deviceTable.get(0x00124b00aa555040n)!.neighbor = false;
++
++            const { macHeader, nwkHeader } = makeLinkStatusHeaders(router16, router64);
++            const payload = encodeLinkStatusPayload([
++                { address: 0x5030, incomingCost: 3, outgoingCost: 3 },
++                { address: 0x5040, incomingCost: 1, outgoingCost: 1 }, // known, not a coordinator neighbor
++                { address: 0x5050, incomingCost: 1, outgoingCost: 1 }, // unknown
++            ]);
++
++            await nwkHandler.processCommand(payload, macHeader, nwkHeader);
++
++            expect(context.sourceRouteTable.get(router16)!.map((route) => route.relayAddresses)).toStrictEqual([[0x5030]]);
++        });
+     });
+ 
+     /**
